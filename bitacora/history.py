@@ -13,6 +13,8 @@ def attach(con, archive_path):
     con.execute("ATTACH DATABASE ? AS st", (path,))
     con.execute("CREATE TABLE IF NOT EXISTS st.views (hash TEXT NOT NULL, at REAL NOT NULL, via TEXT)")
     con.execute("CREATE INDEX IF NOT EXISTS st.idx_views_hash ON views(hash)")
+    from . import labels
+    labels.setup(con)
     con.commit()
 
 

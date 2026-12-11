@@ -16,6 +16,7 @@
     <button data-tab="recent" title="Messages you opened, most recent first">Recent</button>
     <button data-tab="lists">Lists</button>
     <button data-tab="topics">Topics</button>
+    <button data-tab="space">Space</button>
     <button data-tab="ask">Ask</button>
   </nav>
   <form id="searchform">
@@ -26,6 +27,7 @@
       <option value="newest">newest first</option>
       <option value="oldest">oldest first</option>
       <option value="seen">recently opened first</option>
+      <option value="largest">largest first</option>
       <option value="meaning">closest in meaning</option>
     </select>
   </form>
@@ -38,7 +40,9 @@
   <code>has:attachment</code> <code>has:pdf</code> <code>has:zip</code> <code>has:image</code>,
   <code>after:2003-03</code> <code>before:2004</code> <code>year:2003</code>, <code>in:Inbox</code>,
   <code>is:deleted</code> <code>is:duplicate</code> <code>is:doubtful-date</code> <code>is:reply</code>
-  <code>is:seen</code>. Messages you opened recently come first among equally good matches.
+  <code>is:seen</code>, <code>label:Trabajo</code> (also labels inside it and the original folders),
+  <code>size:&gt;5M</code> <code>smaller:100k</code> <code>attachment:&gt;1M</code>.
+  Messages you opened recently come first among equally good matches.
   "Who first wrote to me about…": search and choose <em>oldest first</em>.</p>
 </section>
 <section id="ask" hidden>
@@ -51,12 +55,15 @@
   <div id="answer"></div>
 </section>
 <main>
+  <aside id="labelsbar"></aside>
   <section id="left">
-    <div id="count" class="muted"></div>
+    <div id="listhead"><span id="count" class="muted"></span>
+      <button id="labelall" title="Add or remove a label on every message of this list">Label all…</button></div>
     <ol id="results"></ol>
     <button id="more" hidden>More</button>
   </section>
   <article id="right"><p class="muted" id="summary"></p></article>
 </main>
+<datalist id="labelnames"></datalist>
 </body>
 </html>

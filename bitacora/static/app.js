@@ -21,13 +21,56 @@ async function api(path) {
   return r.json();
 }
 
+async function post(path, body) {
+  const r = await fetch("/api/" + path, { method: "POST", credentials: "same-origin",
+    headers: { "Content-Type": "application/json", "X-Bitacora": "1" }, body: JSON.stringify(body) });
+  if (!r.ok) throw new Error((await r.json().catch(() => ({}))).error || r.status);
+  return r.json();
+}
+
 function ago(t) {
   const d = (Date.now() / 1000 - t) / 86400;
   return d < 1 / 24 ? "less than an hour ago" : d < 1 ? Math.round(d * 24) + " h ago" : Math.round(d) + " days ago";
 }
 
 function day(d) { return d ? d.slice(0, 10) : "undated"; }
-function size(n) { return n > 1e6 ? (n / 1e6).toFixed(1) + " MB" : n > 1e3 ? Math.round(n / 1e3) + " kB" : n + " B"; }
+function size(n) {
+  n = n || 0;
+  return n >= 1073741824 ? (n / 1073741824).toFixed(1) + " GB" : n >= 1048576 ? (n / 1048576).toFixed(1) + " MB" :
+    n >= 1024 ? (n / 1024).toFixed(1) + " kB" : n + " B";
+}
+
+function quoteLabel(l) { return 'label:"' + l + '"'; }
+
+async function loadLabels() {
+  let rows;
+  try { rows = await api("labels"); } catch (e) { return; }
+  const bar = $("#labelsbar");
+  bar.replaceChildren();
+  const names = $("#labelnames");
+  names.replaceChildren();
+  for (const kind of ["own", "folder"]) {
+    const these = rows.filter((r) => r.kind === kind);
+    bar.append(el("h3", {}, kind === "own" ? "Labels" : "Folders"));
+    if (!these.length && kind === "own") bar.append(el("div", { class: "muted lab" }, "none yet"));
+    for (const r of these) {
+      const depth = r.label.split("/").length - 1;
+      const q = quoteLabel(r.label);
+      bar.append(el("div", { class: "lab d" + Math.min(depth, 6) + (state.q === q ? " on" : ""),
+        title: r.label + " · " + size(r.size), onclick: () => searchFor(q) },
+        el("span", { class: "name" }, r.label.split("/").pop()), el("span", { class: "muted" }, r.n)));
+      if (kind === "own") names.append(el("option", { value: r.label }));
+    }
+  }
+}
+
+async function changeLabels(target, add, remove) {
+  try {
+    const res = await post("labels", Object.assign({ add, remove }, target));
+    loadLabels();
+    return res;
+  } catch (e) { alert("Labels not changed: " + e.message); }
+}
 
 function searchFor(q, order) {
   setTab("mail");
@@ -66,9 +109,11 @@ async function runSearch(more) {
         r.last_seen ? el("span", { class: "tag seen", title: "opened " + ago(r.last_seen) }, "seen") : null,
         el("span", { class: "date" }, day(r.date))),
       el("div", { class: "subj" }, r.subject || "(no subject)"),
-      r.snippet ? el("div", { class: "snip" }, r.snippet.replace(/\s+/g, " ")) : null);
+      r.snippet ? el("div", { class: "snip" }, r.snippet.replace(/\s+/g, " ")) : null,
+      r.size ? el("div", { class: "size" }, size(r.size)) : null);
     $("#results").append(li);
   }
+  for (const d of document.querySelectorAll("#labelsbar .lab")) d.classList.remove("on");
   $("#count").textContent = state.total + " messages" + (state.q ? " for " + state.q : "") +
     (state.relaxed ? " (no message has all the words: these have some of them)" : "");
   $("#more").hidden = state.rows.length >= state.total;
@@ -103,6 +148,19 @@ async function showMessage(hash) {
   if (v.list_id) links.append(el("a", { class: "link", onclick: () => searchFor("list:" + v.list_id) }, "List"), " · ");
   links.append(el("a", { href: "/api/raw/" + v.hash }, "Download .eml"));
   right.append(links);
+  const chips = el("div", { class: "chips" });
+  for (const l of v.labels.own) {
+    chips.append(el("span", { class: "chip" }, l, el("button", { title: "Remove this label",
+      onclick: async () => { await changeLabels({ hashes: [v.hash] }, [], [l]); showMessage(v.hash); } }, "×")));
+  }
+  for (const f of v.labels.folders) chips.append(el("span", { class: "chip folder", title: "Folder it was found in" }, f));
+  const input = el("input", { list: "labelnames", placeholder: "add label (A/B)…" });
+  const form = el("form", { class: "addlabel", onsubmit: async (e) => {
+    e.preventDefault();
+    if (input.value.trim()) { await changeLabels({ hashes: [v.hash] }, [input.value.trim()], []); showMessage(v.hash); }
+  } }, input);
+  chips.append(form);
+  right.append(chips);
   const notes = [];
   if (v.date_flags) notes.push("Date doubtful (" + v.date_flags + "): shown " + v.date + " from " + v.date_source);
   if (v.all_deleted) notes.push("Marked deleted in every copy");
@@ -197,6 +255,60 @@ async function runAsk() {
   box.replaceChildren(withCitations(res.answer, res.sources), src);
 }
 
+function table(headers, rows, onclick) {
+  const t = el("table", {}, el("tr", {}, ...headers.map((h) => el("th", {}, h))));
+  for (const r of rows) {
+    t.append(el("tr", {}, ...r.map((c, i) => {
+      const num = typeof c === "number" || (typeof c === "string" && /^[\d.]+ (B|kB|MB|GB)$/.test(c));
+      return el("td", num ? { class: "num" } : {}, i === 0 && onclick ? el("a", { class: "link",
+        onclick: () => onclick(r) }, c) : c);
+    })));
+  }
+  return t;
+}
+
+async function showSpace() {
+  const r = await api("space");
+  const t = r.totals;
+  const right = $("#right");
+  right.replaceChildren(el("h2", {}, "Space"),
+    el("p", {}, t.messages + " messages, " + size(t.messages_size) + " as read (" + t.copies + " copies, " +
+      size(t.copies_size) + "). Attachments: " + t.attachments + ", " + size(t.attachments_size) + "; " +
+      t.distinct_attachments + " distinct, " + size(t.distinct_attachments_size) + ". Stored by bitácora: " +
+      size(t.stored) + "."),
+    el("h3", {}, "Labels and folders"),
+    table(["Label", "Kind", "Messages", "Size", "Attachments"],
+      r.labels.slice().sort((a, b) => b.size - a.size).map((x) => [x.label, x.kind, x.n, size(x.size), size(x.attachments)]),
+      (row) => searchFor(quoteLabel(row[0]), "largest")),
+    el("h3", {}, "Senders taking most space"),
+    table(["Sender", "Name", "Messages", "Size", "Attachments"],
+      r.senders.map((x) => [x.address, x.name || "", x.n, size(x.size), size(x.attachments)]),
+      (row) => searchFor("from:" + row[0], "largest")),
+    el("h3", {}, "By year"),
+    table(["Year", "Messages", "Size", "Attachments"], r.years.map((x) => [x.year, x.n, size(x.size), size(x.attachments)]),
+      (row) => searchFor(row[0] === "undated" ? "is:undated" : "year:" + row[0], "largest")),
+    el("h3", {}, "Attachments by kind"),
+    table(["Kind", "Attached", "Size", "Distinct", "Stored once"],
+      r.kinds.map((x) => [x.kind, x.n, size(x.size), x.distinct, size(x.distinct_size)]),
+      (row) => searchFor("has:" + row[0], "largest")),
+    el("h3", {}, "Largest attachments"),
+    table(["File", "Kind", "Size", "In messages"], r.largest_attachments.map((x) => [x.filename || "-", x.kind || "",
+      size(x.size), x.messages])),
+    el("h3", {}, "Attachments sent more than once (stored once here)"),
+    table(["File", "Size", "Times", "Saved"], r.repeated_attachments.map((x) => [x.filename || "-", size(x.size), x.messages,
+      size(x.saved)])),
+    el("h3", {}, "Largest messages"),
+    table(["Subject", "Date", "From", "Size", "Attachments"], r.largest_messages.map((x) => [x.subject || "(no subject)",
+      day(x.date), x.sender_name || x.sender || "-", size(x.size), x.n_attachments])));
+  // open a message from the largest messages table
+  const rows = right.querySelectorAll("table:last-of-type tr");
+  r.largest_messages.forEach((x, i) => {
+    const td = rows[i + 1] && rows[i + 1].firstChild;
+    if (td) { td.replaceChildren(el("a", { class: "link", onclick: () => { setTab("mail"); showMessage(x.hash); } },
+      x.subject || "(no subject)")); }
+  });
+}
+
 function setTab(tab) {
   const q = $("#q");
   if (state.tab === "mail" && tab !== "mail") state.mailQ = q.value;
@@ -211,6 +323,8 @@ function setTab(tab) {
   $("#left").hidden = tab !== "mail";
   if (tab === "ask") { $("#left").hidden = true; $("#question").focus(); }
   if (tab === "topics") showTopics();
+  if (tab === "space") showSpace();
+  $("#labelsbar").hidden = tab !== "mail";
   if (tab === "people") showPeople($("#q").value.trim());
   if (tab === "lists") showLists();
 }
@@ -227,6 +341,20 @@ document.addEventListener("DOMContentLoaded", async () => {
   $("#order").addEventListener("change", () => state.tab === "mail" ? runSearch() : setTab(state.tab));
   $("#more").addEventListener("click", () => runSearch(true));
   $("#askform").addEventListener("submit", (e) => { e.preventDefault(); runAsk(); });
+  $("#labelall").addEventListener("click", async () => {
+    const text = prompt("Label all " + state.total + " messages of this list.\nWrite +Label to add, -Label to remove " +
+      "(several separated by commas):");
+    if (!text) return;
+    const add = [], remove = [];
+    for (const t of text.split(",").map((x) => x.trim()).filter(Boolean)) {
+      if (t.startsWith("-")) remove.push(t.slice(1)); else add.push(t.replace(/^\+/, ""));
+    }
+    const target = state.order === "meaning" ? { hashes: state.rows.map((r) => r.hash) } :
+      { query: state.q, relaxed: state.relaxed };
+    const res = await changeLabels(target, add, remove);
+    if (res) $("#count").textContent += " · labels changed on " + res.messages + " messages";
+  });
+  loadLabels();
   $("#helpbtn").addEventListener("click", () => { $("#help").hidden = !$("#help").hidden; });
   document.addEventListener("keydown", (e) => {
     if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") {

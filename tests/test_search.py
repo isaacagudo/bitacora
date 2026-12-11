@@ -78,7 +78,10 @@ def test_owner_can_be_set(indexed):
 
 def test_index_is_incremental(tmp_path, tree):
     a = make_archive(tmp_path / "a", tree + "/copy1")
-    assert search.index(a) > 0
+    assert a.con.execute("SELECT count(*) FROM search_ids").fetchone()[0] == 12
+    a.con.execute("DELETE FROM search_fts")
+    a.con.execute("DELETE FROM search_ids")
+    assert search.index(a) == 12
     assert search.index(a) == 0
     a.close()
 
@@ -93,7 +96,7 @@ def test_schema_1_archive_gains_the_new_tables(tmp_path, tree):
     a.close()
     b = Archive(str(tmp_path / "a"))
     assert b.get_meta("schema_version") == "3"
-    assert search.index(b) == 3
+    assert search.index(b) == 3              # the index was dropped with the old schema
     b.close()
     ro = Archive.read_only(str(tmp_path / "a"))
     with pytest.raises(sqlite3.OperationalError):

@@ -21,8 +21,8 @@ messages it used. It never connects to a mail server or to any other service (AD
 ```
 <archive>/bitacora.db        SQLite: sources, messages, copies, skeletons, blobs, attachments, attachment_members,
                              search_fts + search_ids, people, lists, vectors, topics, topic_members
-<archive>/state.db           what the owner opened and asked (ADR 0005), kept apart so the web page reads the archive
-                             read-only
+<archive>/state.db           what the owner opened and asked (ADR 0005) and their own labels (ADR 0007), kept apart so
+                             the web page reads the archive read-only
 <archive>/blobs/ab/cd/<hash> attachment contents, one file per distinct content (raw or zlib)
 ```
 
@@ -91,13 +91,24 @@ Query syntax (also in `bitacora search --help` and behind the "?" in the web pag
 | `list:ofertas` | mailing list |
 | `has:attachment` `has:pdf` `has:zip` `has:image` | attachments, of a kind |
 | `after:2003-03` `before:2004` `year:2003` | dates, inclusive |
-| `in:Inbox` | mail folder of any copy |
+| `label:Trabajo` | a label or any label inside it: own labels and the folders the copies were found in |
+| `in:Inbox` `folder:Inbox` | only the mail folder of any copy |
+| `size:>5M` `larger:5M` `smaller:100k` `attachment:>1M` | message size, attachment size (k, M, G) |
 | `is:deleted` `is:duplicate` `is:doubtful-date` `is:reply` `is:undated` | state |
 | `thread:<hash>` | the whole thread of a message |
 
 Order: best first (BM25, with recently opened messages first among equals, ADR 0005), newest first, oldest first
-(which answers "who first wrote to me about…"), recently opened first, or closest in meaning (ADR 0006). When no
+(which answers "who first wrote to me about…"), recently opened first, largest first, or closest in meaning
+(ADR 0006). When no
 message has all the words, those with some of them are shown, with a note.
+
+## Labels and space (ADR 0007)
+
+`bitacora/labels.py`: Gmail-like labels, several per message, nested with "/": automatic folder labels (where
+each copy was found, with parent folders) and the owner's own labels (in `state.db`). `bitacora/space.py`: where
+the space goes, by label and folder, sender, year and kind of attachment, plus the largest attachments and messages
+and the attachments sent more than once. Both are in the command line (`labels`, `label`, `space`), the text
+interface (`L`, `e`, `S`) and the web page (labels column, chips, "Label all…", Space tab).
 
 ## The local model (ADR 0006)
 
@@ -132,7 +143,7 @@ downloads. Over ssh: `ssh -L 8770:127.0.0.1:8770 host`, then open the printed li
 | `init` | create an empty archive (`--archive DIR`, or `$BITACORA_ARCHIVE`, default `~/bitacora`) |
 | `import PATH... [--inventory DB]` | read mailboxes and store their messages, then analyze and index |
 | `check PATH...` | is every message under these paths in the archive? Exit status 1 if not |
-| `export mbox FILE` / `export eml DIR` | one copy of each message (filters: `--source`, `--folder`; `--all`, `--with-deleted`); an mbox export is read back and compared |
+| `export mbox FILE` / `export eml DIR` | one copy of each message (filters: `--query`, `--source`, `--folder`; `--all`, `--with-deleted`); an mbox export is read back and compared |
 | `verify` | rebuild every copy and read every attachment; exit status 1 on any problem |
 | `backup DIR` | copy the database (SQLite backup) and the attachments not there yet, then verify the copy |
 | `stats` | numbers only: sources, copies, duplicates, damage, dates, threads, attachments, space |
@@ -150,6 +161,9 @@ downloads. Over ssh: `ssh -L 8770:127.0.0.1:8770 host`, then open the printed li
 | `topics [--build] [--k N] [--name]` | topic groups |
 | `ask QUESTION [--filters Q]` | an answer from the archive, citing its messages |
 | `search --meaning TEXT [FILTERS]` | messages closest in meaning |
+| `labels [--own]` | labels and folders with messages and size |
+| `label add\|remove NAME QUERY` / `label rename OLD NEW` | own labels, on every message of a search |
+| `space [--top N]` | where the space goes |
 
 A typical way to free space on a mail server: export the old folders with the mail program, `bitacora import` them,
 `bitacora check` the export, `bitacora backup` to a second disk, and only then delete on the server, by hand.
@@ -163,9 +177,10 @@ A typical way to free space on a mail server: export the old folders with the ma
 3. **Recently opened and local model** (done, ADRs 0005 and 0006): recently opened messages first, a forgiving
    search, search by meaning, topics, questions answered with citations; Ollama or an OpenAI-compatible server,
    local by default.
-4. **Attachments**: text from PDF and office files for search and for the model; remove an attachment and keep the
-   message (with a trash period and a space panel).
-5. **People**: one person across addresses and names; better topic names; a reranker for answers.
+4. **Labels and space** (done, ADR 0007): Gmail-like labels (own and folder), sizes, filters by size, space audit.
+5. **Attachments**: text from PDF and office files for search and for the model; remove an attachment and keep the
+   message (with a trash period), guided by the space audit.
+6. **People**: one person across addresses and names; better topic names; a reranker for answers.
 
 Later: PST and Outlook Express `.dbx`; mailboxes inside other archive formats and disk images through archivero.
 

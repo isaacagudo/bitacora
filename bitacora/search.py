@@ -11,7 +11,11 @@ words, so "reunion" finds "reuniones"):
     list:ofertas                         mailing list (List-Id)
     has:attachment  has:pdf  has:zip     with attachments, of a kind
     after:2003-03  before:2004  year:2003   dates (inclusive, partial dates allowed)
-    in:Inbox                             mail folder name of any copy
+    label:Trabajo                        a label or any label inside it (Trabajo/Proyecto): own labels and
+                                         the mail folders the copies were found in
+    in:Inbox  folder:Inbox               only the mail folder of any copy
+    size:>5M  larger:5M  smaller:100k    message size (k, M, G)
+    attachment:>1M                       with an attachment of that size
     topic:3                              messages of a topic (see `bitacora topics`)
     is:deleted  is:duplicate  is:doubtful-date  is:reply  is:undated
     is:seen                              messages you opened (text or web interface)
@@ -197,6 +201,19 @@ def _date_bound(s, end):
     return "%04d-12-31 23:59:59" % y
 
 
+SIZE_RE = re.compile(r"^(<=|>=|<|>)?\s*(\d+(?:[.,]\d+)?)\s*([kmgKMG]?)[bB]?$")
+
+
+def _size_bound(value, default_op):
+    """('>', bytes) from '>5M', '500k', '<=1.5G'."""
+    m = SIZE_RE.match(value.strip())
+    if not m:
+        raise ValueError("size as 500k, 5M, >1G or <100k: %s" % value)
+    n = float(m.group(2).replace(",", "."))
+    n *= {"": 1, "k": 1024, "m": 1024 ** 2, "g": 1024 ** 3}[m.group(3).lower()]
+    return m.group(1) or default_op, int(n)
+
+
 def parse_query(q):
     """(fts expression or None, negative fts expression or None, SQL conditions, SQL arguments)."""
     pos, neg, conds, args = [], [], [], []
@@ -245,7 +262,15 @@ def parse_query(q):
             c, a = "m.date <= ?", [_date_bound(value, True)]
         elif key == "year":
             c, a = "m.date BETWEEN ? AND ?", [_date_bound(value, False), _date_bound(value, True)]
-        elif key == "in":
+        elif key == "label":
+            from . import labels
+            c, a = labels.condition(value)
+        elif key in ("size", "larger", "smaller", "attachment"):
+            op, n = _size_bound(value, {"larger": ">=", "smaller": "<"}.get(key, ">="))
+            c = ("m.size %s ?" % op) if key != "attachment" else \
+                "m.hash IN (SELECT message FROM attachments WHERE size %s ?)" % op
+            a = [n]
+        elif key in ("in", "folder"):
             c, a = "m.hash IN (SELECT c.hash FROM copies c JOIN sources s ON s.id=c.source WHERE lower(s.folder)=?)",\
                 [value.lower()]
         elif key == "is":
@@ -276,7 +301,7 @@ SEEN = ("LEFT JOIN (SELECT hash, max(at) AS last_seen, count(*) AS n_seen FROM s
 # Recently opened messages come first among equally good matches (ADR 0005): a boost that fades over weeks.
 BOOST = ("coalesce(4.0 / (1.0 + (julianday('now') - julianday(v.last_seen, 'unixepoch')) / 7.0) "
          "+ 0.5 * min(v.n_seen, 6), 0)")
-ORDERS = ("relevance", "newest", "oldest", "seen")
+ORDERS = ("relevance", "newest", "oldest", "seen", "largest")
 
 
 def _build(q, relax=False):
@@ -313,25 +338,26 @@ def search(con, q, limit=50, offset=0, order=None, relax=False):
         rank = "-" + BOOST
         snippet = "NULL"
     by = {"relevance": rank + ", m.date DESC", "newest": "m.date IS NULL, m.date DESC",
-          "oldest": "m.date IS NULL, m.date", "seen": "v.last_seen IS NULL, v.last_seen DESC, m.date DESC"}[order]
+          "oldest": "m.date IS NULL, m.date", "seen": "v.last_seen IS NULL, v.last_seen DESC, m.date DESC",
+          "largest": "m.size DESC, m.date DESC"}[order]
     sql = ("SELECT m.hash, m.date, m.sender, m.sender_name, m.recipients, m.subject, m.n_attachments, m.thread, "
-           "m.all_deleted, m.date_flags, m.list_id, %s, v.last_seen, v.n_seen FROM %s WHERE %s ORDER BY %s "
+           "m.all_deleted, m.date_flags, m.list_id, %s, v.last_seen, v.n_seen, m.size FROM %s WHERE %s ORDER BY %s "
            "LIMIT ? OFFSET ?" % (snippet, frm, where, by))
     keys = ("hash", "date", "sender", "sender_name", "recipients", "subject", "n_attachments", "thread",
-            "deleted", "date_flags", "list_id", "snippet", "last_seen", "n_seen")
+            "deleted", "date_flags", "list_id", "snippet", "last_seen", "n_seen", "size")
     return [dict(zip(keys, r)) for r in con.execute(sql, args + [limit, offset])]
 
 
 def rows_for(con, hashes):
     """Rows like search() for these messages, in this order."""
     keys = ("hash", "date", "sender", "sender_name", "recipients", "subject", "n_attachments", "thread",
-            "deleted", "date_flags", "list_id", "snippet", "last_seen", "n_seen")
+            "deleted", "date_flags", "list_id", "snippet", "last_seen", "n_seen", "size")
     found = {}
     for i in range(0, len(hashes), 500):
         part = hashes[i:i + 500]
         for r in con.execute(
                 "SELECT m.hash, m.date, m.sender, m.sender_name, m.recipients, m.subject, m.n_attachments, "
-                "m.thread, m.all_deleted, m.date_flags, m.list_id, NULL, v.last_seen, v.n_seen FROM messages m "
+                "m.thread, m.all_deleted, m.date_flags, m.list_id, NULL, v.last_seen, v.n_seen, m.size FROM messages m "
                 + SEEN + " WHERE m.hash IN (%s)" % ",".join("?" * len(part)), part):
             found[r[0]] = dict(zip(keys, r))
     return [found[h] for h in hashes if h in found]
@@ -354,7 +380,7 @@ def find(con, q, limit=50, offset=0, order=None):
 
 
 FILTER_KEYS = {"from", "to", "cc", "with", "list", "has", "after", "before", "year", "in", "is", "thread", "topic",
-               "subject", "file", "filename"}
+               "subject", "file", "filename", "label", "folder", "size", "larger", "smaller", "attachment"}
 
 
 def split_filters(q):

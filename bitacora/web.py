@@ -15,7 +15,7 @@ import secrets
 import threading
 import urllib.parse
 
-from . import history, search, view
+from . import history, labels, search, view
 from .store import Archive
 
 HOST = "127.0.0.1"
@@ -102,6 +102,34 @@ def make_handler(archive_path, port, token):
             except ValueError as err:
                 return self.send(400, {"error": str(err)})
 
+        def do_POST(self):
+            """Changes to own labels only. Besides the host and token checks, a request must be JSON with the
+            X-Bitacora header (a page elsewhere cannot send that without the browser asking first) and, if the
+            browser says where it comes from, come from this page."""
+            if not self.allowed_host() or not self.has_token():
+                return self.send(403, {"error": "forbidden"})
+            origin = self.headers.get("Origin")
+            if origin and origin not in ("http://%s:%d" % (HOST, port), "http://localhost:%d" % port):
+                return self.send(403, {"error": "wrong origin"})
+            if self.headers.get("X-Bitacora") != "1" or \
+                    not (self.headers.get("Content-Type") or "").startswith("application/json"):
+                return self.send(403, {"error": "missing header"})
+            if urllib.parse.urlsplit(self.path).path != "/api/labels":
+                return self.send(404, {"error": "not found"})
+            try:
+                body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 1 << 20)))
+                con = arch().con
+                if "query" in body:
+                    hashes = [r["hash"] for r in search.search(con, body["query"], limit=10_000_000,
+                                                                relax=bool(body.get("relaxed")))]
+                else:
+                    hashes = [str(h) for h in body.get("hashes", [])][:100_000]
+                added = sum(labels.add(con, x, hashes) for x in body.get("add", []))
+                removed = sum(labels.remove(con, x, hashes) for x in body.get("remove", []))
+                return self.send(200, {"messages": len(hashes), "added": added, "removed": removed})
+            except (ValueError, TypeError, KeyError) as err:
+                return self.send(400, {"error": str(err)})
+
         def api(self, parts, qs):
             a = arch()
             con = a.con
@@ -124,7 +152,13 @@ def make_handler(archive_path, port, token):
                 if not v:
                     return self.send(404, {"error": "no such message"})
                 history.record(con, v["hash"], "web")
+                v["labels"] = labels.of_message(con, v["hash"])
                 return self.send(200, v)
+            if what == "labels":
+                return self.send(200, labels.all_labels(con))
+            if what == "space":
+                from . import space
+                return self.send(200, space.report(a))
             if what in ("meaning", "ask", "topics", "questions"):
                 return self.model_api(a, what, qs)
             if what == "people":

@@ -7,7 +7,7 @@ sys.path.insert(0, os.path.dirname(__file__))
 
 import mailgen  # noqa: E402
 
-from bitacora import analyze, importer  # noqa: E402
+from bitacora import analyze, importer, search  # noqa: E402
 from bitacora.store import Archive  # noqa: E402
 
 
@@ -31,6 +31,7 @@ def make_archive(path, *sources, quiet=True):
     a = Archive(str(path), create=True)
     importer.import_sources(a, importer.find_sources([str(s) for s in sources]), quiet=quiet)
     analyze.analyze(a.con)
+    search.index(a)
     a.con.commit()
     return a
 

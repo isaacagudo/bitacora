@@ -34,13 +34,31 @@ class Spec:
                                max([i[3] or 0 for i in self.items] or [0]))
 
     def folder(self):
-        base = posixpath.basename((self.inner or self.path).replace(os.sep, "/").rstrip("/"))
-        if self.format == "maildir" and base in ("cur", "new"):
-            base = posixpath.basename(posixpath.dirname((self.inner or self.path).replace(os.sep, "/")))
-        for suffix in (".mbox", ".sbd", ".mbx"):
-            if base.lower().endswith(suffix):
-                base = base[:-len(suffix)]
-        return base or "(root)"
+        """The folder label (ADR 0007), with its parents: Thunderbird "Inbox.sbd/Trabajo" -> "Inbox/Trabajo",
+        Apple Mail "Trabajo.mbox/Proyecto.mbox" -> "Trabajo/Proyecto", maildir++ ".Trabajo.Proyecto" ->
+        "Trabajo/Proyecto" (the maildir root is "Inbox")."""
+        parts = [p for p in (self.inner or self.path).replace(os.sep, "/").split("/") if p]
+        if not parts:
+            return "(root)"
+        if self.format == "maildir":
+            base = parts[-1]
+            return "/".join(x for x in base.split(".") if x) if base.startswith(".") else "Inbox"
+        name = _strip_suffix(parts[-1])
+        chain = [name]
+        for p in reversed(parts[:-1]):
+            low = p.lower()
+            if low.endswith(".sbd") or low.endswith(".mbox"):
+                chain.insert(0, _strip_suffix(p))
+            else:
+                break
+        return "/".join(chain) or "(root)"
+
+
+def _strip_suffix(name):
+    for suffix in (".mbox", ".sbd", ".mbx"):
+        if name.lower().endswith(suffix):
+            return name[:-len(suffix)]
+    return name
 
 
 # ---------------------------------------------------------------- finding mailboxes

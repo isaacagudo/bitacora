@@ -6,17 +6,21 @@ Screens: a list of messages (a search), one message, people, mailing lists. Keys
 import curses
 import textwrap
 
-from . import history, search, view
+from . import history, labels, search, view
+from .space import human
 
 HELP = {
-    "list": "/ search  m by meaning  a ask  Enter open  o order  r recent  p people  l lists  T topics  q back",
+    "list": "/ search  m meaning  a ask  Enter open  o order  L label all  e labels  S space  r recent  p people  "
+            "l lists  T topics  q back",
+    "labels": "Enter its mail  o order by size/name  q back",
+    "space": "↑↓ scroll  q back",
     "answer": "↑↓ choose a source  Enter open it  a ask again  q back",
     "topics": "Enter its mail  q back",
-    "message": "↑↓ scroll  t thread  f mail with sender  q back",
+    "message": "↑↓ scroll  t thread  f mail with sender  L labels  q back",
     "people": "/ filter  Enter their mail (oldest first)  o order  q back",
     "lists": "Enter its mail  q back",
 }
-ORDERS = ("relevance", "newest", "oldest", "seen")
+ORDERS = ("relevance", "newest", "oldest", "seen", "largest")
 PEOPLE_ORDERS = ("messages", "first", "last", "name")
 
 
@@ -128,7 +132,8 @@ class ListScreen(Screen):
         who = r["sender_name"] or r["sender"] or "-"
         mark = ("@" if r["n_attachments"] else " ") + ("x" if r["deleted"] else " ") + ("*" if r["last_seen"]
                                                                                           else " ")
-        return " %-10s  %-22.22s %s %s" % ((r["date"] or "undated")[:10], who, mark, r["subject"] or "(no subject)")
+        return " %-10s  %-22.22s %s %8s  %s" % ((r["date"] or "undated")[:10], who, mark, human(r.get("size")),
+                                               r["subject"] or "(no subject)")
 
     def key(self, k):
         if super().key(k):
@@ -139,6 +144,13 @@ class ListScreen(Screen):
             q = self.app.ask("Search: ", self.query)
             if q is not None:
                 self.app.push(ListScreen(self.app, q))
+        elif k == "L" and self.items:
+            n = self.total
+            if self.app.ask("Label all %d messages of this list? (y/n) " % n) in ("y", "s", "Y", "S"):
+                hashes = [r["hash"] for r in search.search(self.app.con, self.query, limit=10_000_000,
+                                                           relax=self.relaxed)] if not self.fixed else \
+                    [r["hash"] for r in self.items]
+                self.app.edit_labels(hashes)
         elif k == "o" and not self.fixed:
             cur = self.order or ("relevance" if search.has_words(self.query) else "newest")
             self.order = ORDERS[(ORDERS.index(cur) + 1) % len(ORDERS)]
@@ -166,6 +178,9 @@ class MessageScreen(Screen):
         for k in ("Date", "From", "To", "Cc", "Subject", "List-Id"):
             if v["headers"].get(k):
                 out += textwrap.wrap("%s: %s" % (k, v["headers"][k]), w - 1, subsequent_indent="    ") or [""]
+        labs = labels.of_message(self.app.con, v["hash"])
+        out.append("Labels: %s%s" % (", ".join(labs["own"]) or "-", "   (folders: %s)" % ", ".join(labs["folders"])
+                                     if labs["folders"] else ""))
         notes = []
         if v["date_flags"]:
             notes.append("date doubtful (%s), shown: %s from %s" % (v["date_flags"], v["date"], v["date_source"]))
@@ -220,6 +235,9 @@ class MessageScreen(Screen):
         if k == "t" and self.v["thread"]:
             self.app.push(ListScreen(self.app, "thread:%s" % self.v["hash"], "oldest",
                                      label="thread of “%s”" % (self.v["subject"] or "")))
+        elif k == "L":
+            self.app.edit_labels([self.v["hash"]])
+            self.width = None
         elif k == "f" and self.v["sender"]:
             self.app.push(ListScreen(self.app, "with:%s" % self.v["sender"], "oldest",
                                      label="mail with %s" % self.v["sender"]))
@@ -366,6 +384,76 @@ class TopicsScreen(Screen):
         return False
 
 
+class LabelsScreen(Screen):
+    kind = "labels"
+
+    def __init__(self, app):
+        super().__init__(app)
+        self.by_size = False
+        self.load()
+
+    def load(self):
+        self.items = labels.all_labels(self.app.con)
+        if self.by_size:
+            self.items.sort(key=lambda e: -e["size"])
+
+    def rows(self):
+        return self.items
+
+    def title(self):
+        return " Labels · %d (own, then folders)%s" % (len(self.items), " · by size" if self.by_size else "")
+
+    def line(self, e, w):
+        name = ("  " * e["label"].count("/") + e["label"].rsplit("/", 1)[-1]) if not self.by_size else e["label"]
+        return " %-6s %-40.40s %7d messages %10s  attachments %10s" % (e["kind"], name, e["n"], human(e["size"]),
+                                                                     human(e["attachments"]))
+
+    def key(self, k):
+        if super().key(k):
+            return True
+        if k in ("\n", curses.KEY_ENTER) and self.items:
+            e = self.items[self.pos]
+            self.app.push(ListScreen(self.app, 'label:"%s"' % e["label"], label="label %s" % e["label"]))
+        elif k == "o":
+            self.by_size = not self.by_size
+            self.load()
+        else:
+            return False
+        return True
+
+
+class SpaceScreen(Screen):
+    kind = "space"
+
+    def __init__(self, app):
+        super().__init__(app)
+        import contextlib
+        import io
+        from . import space
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            space.print_report(space.report(app.archive))
+        self.lines = buf.getvalue().split("\n")
+
+    def rows(self):
+        return self.lines
+
+    def title(self):
+        return " Space"
+
+    def line(self, r, w):
+        return r
+
+    def draw(self, win):
+        MessageScreen.draw(self, win)
+
+    def key(self, k):
+        if k in (curses.KEY_DOWN, "j"):
+            self.pos += 1
+            return True
+        return super().key(k)
+
+
 class App:
     def __init__(self, archive, win):
         self.archive, self.con, self.win = archive, archive.con, win
@@ -399,6 +487,28 @@ class App:
                     buf.append(k)
         finally:
             curses.curs_set(0)
+
+    def edit_labels(self, hashes):
+        """+Name adds, -Name removes, several separated by commas: '+Viajes/2004, -Pendiente'."""
+        text = self.ask("Labels (+add -remove, commas): ")
+        if not text:
+            return
+        done = []
+        try:
+            for item in text.split(","):
+                item = item.strip()
+                if not item:
+                    continue
+                if item.startswith("-"):
+                    labels.remove(self.con, item[1:], hashes)
+                    done.append("-" + labels.clean(item[1:]))
+                else:
+                    name = item.lstrip("+")
+                    labels.add(self.con, name, hashes)
+                    done.append("+" + labels.spelled(self.con, name))
+            self.status = "%s on %d message(s)" % (" ".join(done), len(hashes))
+        except ValueError as err:
+            self.status = str(err)
 
     def model_action(self, k):
         from . import meaning, model
@@ -438,6 +548,10 @@ class App:
                 self.push(ListsScreen(self))
             elif k == "r":
                 self.push(ListScreen(self, "is:seen", "seen", label="recently opened"))
+            elif k == "e":
+                self.push(LabelsScreen(self))
+            elif k == "S":
+                self.push(SpaceScreen(self))
             elif k == "T":
                 self.push(TopicsScreen(self))
             elif k in ("a", "m"):

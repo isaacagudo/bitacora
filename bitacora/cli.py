@@ -57,8 +57,9 @@ def _line(r, width=150):
     who = r["sender_name"] or r["sender"] or "-"
     flags = ("@" if r["n_attachments"] else " ") + ("x" if r["deleted"] else " ") + ("*" if r.get("last_seen")
                                                                                        else " ")
-    return ("%-10s %-24.24s %s %s  %s" % ((r["date"] or "undated")[:10], who, flags, r["hash"][:10],
-                                          r["subject"] or "(no subject)"))[:width]
+    from .space import human
+    return ("%-10s %-24.24s %s %8s %s  %s" % ((r["date"] or "undated")[:10], who, flags, human(r.get("size")),
+                                              r["hash"][:10], r["subject"] or "(no subject)"))[:width]
 
 
 def cmd_search(args):
@@ -192,6 +193,51 @@ def cmd_ask(args):
     a.close()
 
 
+def cmd_space(args):
+    from . import space
+    a = _archive(args)
+    space.print_report(space.report(a, top=args.top))
+    a.close()
+
+
+def cmd_labels(args):
+    from . import labels, space
+    a = _archive(args)
+    for e in labels.all_labels(a.con):
+        if args.own and e["kind"] != "own":
+            continue
+        print("%-6s %-50s %7d messages %10s" % (e["kind"], e["label"], e["n"], space.human(e["size"])))
+    a.close()
+
+
+def cmd_label(args):
+    from . import labels
+    a = _archive(args)
+    try:
+        if args.action == "rename":
+            if len(args.rest) != 1:
+                sys.exit("bitacora label rename OLD NEW")
+            print("Renamed on %d messages." % labels.rename(a.con, args.name, args.rest[0]))
+        else:
+            q = " ".join(args.rest)
+            if not q:
+                sys.exit("Say which messages: a search (e.g. from:ana after:2003) or a message hash.")
+            if all(len(w) >= 8 and all(c in "0123456789abcdef" for c in w) for w in args.rest):
+                hashes = [r[0] for w in args.rest for r in a.con.execute(
+                    "SELECT hash FROM messages WHERE hash LIKE ? AND hidden=0", (w + "%",))]
+            else:
+                hashes = [r["hash"] for r in search.search(a.con, q, limit=10_000_000)]
+            if args.action == "add":
+                n, name = labels.add(a.con, args.name, hashes), labels.spelled(a.con, args.name)
+                print("Label %r added to %d messages (%d matched)." % (name, n, len(hashes)))
+            else:
+                n = labels.remove(a.con, args.name, hashes)
+                print("Label %r removed from %d messages." % (labels.clean(args.name), n))
+    except ValueError as err:
+        sys.exit(str(err))
+    a.close()
+
+
 def cmd_tui(args):
     from . import tui
     a = _archive(args)
@@ -214,7 +260,8 @@ def cmd_check(args):
 
 def cmd_export(args):
     a = _archive(args)
-    sel = dict(source=args.source, folder=args.folder, with_hidden=args.all, with_deleted=args.with_deleted)
+    sel = dict(source=args.source, folder=args.folder, with_hidden=args.all, with_deleted=args.with_deleted,
+               query=args.query)
     if args.format == "mbox":
         ops.export_mbox(a, args.out, **sel)
     else:
@@ -321,6 +368,20 @@ def main(argv=None):
     s.add_argument("--clear", action="store_true", help="forget which messages were opened")
     s.set_defaults(func=cmd_recent)
 
+    s = sub.add_parser("space", help="where the space goes: labels, senders, years, kinds, largest")
+    s.add_argument("--top", type=int, default=25)
+    s.set_defaults(func=cmd_space)
+
+    s = sub.add_parser("labels", help="labels with their messages and size (own and folders)")
+    s.add_argument("--own", action="store_true", help="only your own labels")
+    s.set_defaults(func=cmd_labels)
+
+    s = sub.add_parser("label", help="add, remove or rename an own label (Gmail-like; Parent/Child allowed)")
+    s.add_argument("action", choices=("add", "remove", "rename"))
+    s.add_argument("name", help="the label, e.g. Trabajo/Proyecto X")
+    s.add_argument("rest", nargs="*", help="add/remove: a search or message hashes; rename: the new name")
+    s.set_defaults(func=cmd_label)
+
     s = sub.add_parser("model", help="show or set the local model (ADR 0006)")
     s.add_argument("--endpoint", help="default http://127.0.0.1:11434 (Ollama)")
     s.add_argument("--api", choices=("ollama", "openai"), help="Ollama API or an OpenAI-compatible server")
@@ -365,6 +426,7 @@ def main(argv=None):
     s.add_argument("out", help="mbox file to create, or folder for .eml files")
     s.add_argument("--source", type=int, help="only messages of this source (see `sources`)")
     s.add_argument("--folder", help="only messages from mail folders with this name (Inbox, Sent...)")
+    s.add_argument("--query", help="only messages matching a search, e.g. 'label:Trabajo after:2003'")
     s.add_argument("--all", action="store_true", help="also damaged copies merged into a better one")
     s.add_argument("--with-deleted", action="store_true", help="also messages whose every copy is marked deleted")
     s.set_defaults(func=cmd_export)

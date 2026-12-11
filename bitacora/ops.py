@@ -56,7 +56,15 @@ def check(archive, paths, show=20, cfg=None):
 
 
 # ---------------------------------------------------------------- export
-def _selection(con, source=None, folder=None, with_hidden=False, with_deleted=False):
+def _selection(con, source=None, folder=None, with_hidden=False, with_deleted=False, query=None):
+    if query:
+        from . import search
+        wanted = {r["hash"] for r in search.search(con, query, limit=100_000_000)}
+        return [r for r in _selection(con, source, folder, with_hidden, with_deleted) if r[0] in wanted]
+    return list(_selection_rows(con, source, folder, with_hidden, with_deleted))
+
+
+def _selection_rows(con, source=None, folder=None, with_hidden=False, with_deleted=False):
     where = ["m.embedded_in IS NULL"]
     args = []
     if not with_hidden:

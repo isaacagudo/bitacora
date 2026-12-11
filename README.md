@@ -36,6 +36,10 @@ bitacora --archive ~/bitacora people
 bitacora --archive ~/bitacora tui
 bitacora --archive ~/bitacora web
 bitacora --archive ~/bitacora recent
+bitacora --archive ~/bitacora search size:\>5M --order largest
+bitacora --archive ~/bitacora label add "Trabajo/Proyecto X" from:ana subject:proyecto
+bitacora --archive ~/bitacora labels
+bitacora --archive ~/bitacora space
 ```
 
 With a local model ([Ollama](https://ollama.com), models changeable with `bitacora model`):
@@ -61,14 +65,21 @@ Set `BITACORA_ARCHIVE` to skip `--archive`. With an [archivero](https://github.c
 the export (exit status 0 means every message is in the archive), make a backup, and only then delete on the server.
 
 `search` understands words and `"phrases"`, `-word`, `from:`, `to:`, `with:`, `subject:`, `file:`, `list:`,
-`has:attachment`/`has:pdf`/`has:zip`, `after:`, `before:`, `year:`, `in:Inbox`, `is:deleted` and more
+`label:`, `has:attachment`/`has:pdf`/`has:zip`, `size:>5M`, `attachment:>1M`, `after:`, `before:`, `year:`,
+`in:Inbox`, `is:deleted` and more
 (`bitacora search --help`); `--order oldest` answers "who first wrote to me about…".
 
 `tui` is a text interface (keys on the bottom line: `/` search, `m` by meaning, `a` ask, Enter open, `t` thread,
-`f` all mail with the sender, `r` recently opened, `p` people, `l` lists, `T` topics, `o` order, `q` back). `web` serves a local page on 127.0.0.1 and prints a secret
+`f` all mail with the sender, `L` labels, `e` all labels, `S` space, `r` recently opened, `p` people, `l` lists,
+`T` topics, `o` order, `q` back). `web` serves a local page on 127.0.0.1 and prints a secret
 link to open; from another computer use `ssh -L 8770:127.0.0.1:8770 host` and open the same link. Neither shows
 mail HTML (it is turned into text, so no remote image or tracker is ever loaded); see
 [ADR 0004](docs/adr/0004-search-and-local-interfaces.md).
+
+Labels work as in Gmail: several per message, nested with "/" (`Trabajo/Proyecto X`); the folders the mail was
+found in are labels too, automatically. Own labels never change the archive. `space` (and the Space tab) shows
+where the space goes: by label and folder, sender, year and kind of attachment, and the largest attachments and
+messages ([ADR 0007](docs/adr/0007-labels-and-space.md)).
 
 `stats` prints numbers only (no names, addresses, subjects or paths), so its output can be shared.
 
