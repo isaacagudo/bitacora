@@ -1,0 +1,32 @@
+[build-system]
+requires = ["setuptools>=61"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "bitacora"
+version = "0.1.0"
+description = "A local, offline archive of old mail: every copy kept byte for byte, attachments stored once."
+readme = "README.md"
+requires-python = ">=3.10"
+license = { text = "MIT" }
+authors = [{ name = "Isaac Agudo" }]
+dependencies = []
+keywords = ["email", "archive", "mbox", "thunderbird", "maildir", "emlx", "deduplication", "offline"]
+
+[project.optional-dependencies]
+dev = ["pytest"]
+
+[project.urls]
+Repository = "https://github.com/isaacagudo/bitacora"
+
+[project.scripts]
+bitacora = "bitacora.cli:main"
+
+[tool.setuptools]
+packages = ["bitacora"]
+
+[tool.ruff]
+line-length = 120
+
+[tool.ruff.lint.per-file-ignores]
+"tests/mailgen.py" = ["E501", "E741"]
