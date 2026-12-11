@@ -55,7 +55,8 @@ def cmd_index(args):
 
 def _line(r, width=150):
     who = r["sender_name"] or r["sender"] or "-"
-    flags = ("@" if r["n_attachments"] else " ") + ("x" if r["deleted"] else " ")
+    flags = ("@" if r["n_attachments"] else " ") + ("x" if r["deleted"] else " ") + ("*" if r.get("last_seen")
+                                                                                       else " ")
     return ("%-10s %-24.24s %s %s  %s" % ((r["date"] or "undated")[:10], who, flags, r["hash"][:10],
                                           r["subject"] or "(no subject)"))[:width]
 
@@ -63,11 +64,23 @@ def _line(r, width=150):
 def cmd_search(args):
     a = _archive(args)
     q = " ".join(args.query)
+    if args.meaning:
+        from . import meaning, model
+        try:
+            rows = meaning.find_by_meaning(a, args.meaning, filters=q, limit=args.limit)
+        except model.ModelError as err:
+            sys.exit(str(err))
+        for r in rows:
+            print("%.2f " % r["similarity"] + _line(r))
+        a.close()
+        return
     try:
-        rows = search.search(a.con, q, limit=args.limit, order=args.order)
-        total = search.count(a.con, q)
-    except (ValueError, Exception) as err:
+        res = search.find(a.con, q, limit=args.limit, order=args.order)
+    except Exception as err:
         sys.exit("Search not understood: %s" % err)
+    rows, total = res["rows"], res["total"]
+    if res["relaxed"]:
+        print("No message has all the words; these have some of them.")
     for r in rows:
         print(_line(r))
         if args.snippets and r["snippet"]:
@@ -100,6 +113,82 @@ def cmd_owner(args):
         search.refresh_people(a.con)
         a.con.commit()
     print("Owner addresses: %s" % (", ".join(search.owner_addresses(a.con)) or "(none found)"))
+    a.close()
+
+
+def cmd_recent(args):
+    a = _archive(args)
+    if args.clear:
+        from . import history
+        print("Forgot %d opened messages." % history.clear(a.con))
+    else:
+        for r in search.search(a.con, "is:seen", limit=args.limit, order="seen"):
+            print(_line(r))
+    a.close()
+
+
+def cmd_model(args):
+    from . import model
+    a = _archive(args)
+    values = {k: v for k, v in (("endpoint", args.endpoint), ("api", args.api), ("embed", args.embed),
+                                ("chat", args.chat), ("allow_remote", args.allow_remote)) if v is not None}
+    if values:
+        model.set_config(a.con, **values)
+    cfg = model.config(a.con)
+    for k in ("endpoint", "api", "embed", "chat", "allow_remote"):
+        print("%-13s %s" % (k, cfg[k] or "-"))
+    try:
+        model.Client(cfg)
+    except model.ModelError as err:
+        print("Not usable: %s" % err)
+    if args.test:
+        try:
+            c = model.Client(cfg)
+            v = c.embed(["prueba"])[0]
+            print("Embedding model answers (%d dimensions)." % len(v))
+            print("Chat model answers: %s" % c.chat([{"role": "user", "content": "Reply with the word ok."}])[:60])
+        except model.ModelError as err:
+            sys.exit(str(err))
+    a.close()
+
+
+def cmd_embed(args):
+    from . import meaning, model
+    a = _archive(args)
+    try:
+        meaning.embed_all(a, limit=args.limit, quiet=False)
+    except model.ModelError as err:
+        sys.exit(str(err))
+    a.close()
+
+
+def cmd_topics(args):
+    from . import meaning, model
+    a = _archive(args)
+    if args.build:
+        try:
+            meaning.build_topics(a, k=args.k, name_with_model=args.name, quiet=False)
+        except model.ModelError as err:
+            sys.exit(str(err))
+    for t in meaning.topics(a.con):
+        print("%4d  %-40.40s %6d messages  %s .. %s  [%s]" % (t["id"], t["label"], t["n"], (t["first"] or "-")[:10],
+                                                           (t["last"] or "-")[:10], t["words"]))
+    a.close()
+
+
+def cmd_ask(args):
+    from . import meaning, model
+    a = _archive(args)
+    try:
+        res = meaning.ask(a, " ".join(args.question), filters=args.filters or "")
+    except model.ModelError as err:
+        sys.exit(str(err))
+    print(res["answer"])
+    print()
+    for s in res["sources"]:
+        print("%s[%d] %s  %-24.24s %s  %s" % ("*" if s.get("cited") else " ", s["n"], (s["date"] or "undated")[:10],
+                                             s["sender_name"] or s["sender"] or "-", s["hash"][:10],
+                                             s["subject"] or ""))
     a.close()
 
 
@@ -165,12 +254,15 @@ def cmd_sources(args):
 
 
 def cmd_show(args):
+    from . import history
     a = _archive(args)
     rows = a.con.execute("SELECT c.skeleton FROM copies c JOIN messages m ON m.hash=c.hash WHERE m.hash LIKE ? "
                          "ORDER BY c.deleted, coalesce(c.damage,'')<>'' LIMIT 2", (args.hash + "%",)).fetchall()
     if not rows:
         sys.exit("No message with a hash starting %s" % args.hash)
     sys.stdout.buffer.write(a.rebuild_copy(rows[0][0]))
+    h = a.con.execute("SELECT hash FROM copies WHERE skeleton=? LIMIT 1", (rows[0][0],)).fetchone()[0]
+    history.record(a.con, h, "cli")
     a.close()
 
 
@@ -202,10 +294,13 @@ def main(argv=None):
     s = sub.add_parser("search", help="search messages; `bitacora search --help` for the syntax",
                        description=search.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     s.add_argument("query", nargs="*")
-    s.add_argument("--order", choices=("relevance", "newest", "oldest"),
-                   help="default: relevance with words, newest without; oldest = who wrote first")
+    s.add_argument("--order", choices=search.ORDERS,
+                   help="default: relevance with words, newest without; oldest = who wrote first; "
+                        "seen = recently opened first")
     s.add_argument("--limit", type=int, default=50)
     s.add_argument("--snippets", action="store_true", help="show where the words were found")
+    s.add_argument("--meaning", metavar="TEXT", help="closest in meaning to TEXT (needs `bitacora embed`); the "
+                                                     "query, if any, filters (dates, people...)")
     s.set_defaults(func=cmd_search)
 
     s = sub.add_parser("people", help="people in the archive, most messages first")
@@ -220,6 +315,35 @@ def main(argv=None):
     s = sub.add_parser("owner", help="show or set the archive owner's addresses (left out of people)")
     s.add_argument("addresses", nargs="*")
     s.set_defaults(func=cmd_owner)
+
+    s = sub.add_parser("recent", help="messages you opened, most recent first")
+    s.add_argument("--limit", type=int, default=30)
+    s.add_argument("--clear", action="store_true", help="forget which messages were opened")
+    s.set_defaults(func=cmd_recent)
+
+    s = sub.add_parser("model", help="show or set the local model (ADR 0006)")
+    s.add_argument("--endpoint", help="default http://127.0.0.1:11434 (Ollama)")
+    s.add_argument("--api", choices=("ollama", "openai"), help="Ollama API or an OpenAI-compatible server")
+    s.add_argument("--embed", help="embedding model name")
+    s.add_argument("--chat", help="chat model name")
+    s.add_argument("--allow-remote", metavar="HOST", help="allow this host (not this machine) as endpoint")
+    s.add_argument("--test", action="store_true", help="check that both models answer")
+    s.set_defaults(func=cmd_model)
+
+    s = sub.add_parser("embed", help="give each message a vector for search by meaning and topics (resumable)")
+    s.add_argument("--limit", type=int, help="at most this many messages now (newest first)")
+    s.set_defaults(func=cmd_embed)
+
+    s = sub.add_parser("topics", help="topic groups (build them with --build after `embed`)")
+    s.add_argument("--build", action="store_true", help="group the messages again")
+    s.add_argument("--k", type=int, help="number of topics (default about sqrt(messages/2))")
+    s.add_argument("--name", action="store_true", help="ask the chat model to name each topic")
+    s.set_defaults(func=cmd_topics)
+
+    s = sub.add_parser("ask", help="ask a question; the answer cites the messages it comes from")
+    s.add_argument("question", nargs="+")
+    s.add_argument("--filters", help="a search query to look only among some messages (from:, after:...)")
+    s.set_defaults(func=cmd_ask)
 
     s = sub.add_parser("tui", help="text interface (works over ssh)")
     s.add_argument("query", nargs="*", help="search to start with")

@@ -15,7 +15,7 @@ import secrets
 import threading
 import urllib.parse
 
-from . import search, view
+from . import history, search, view
 from .store import Archive
 
 HOST = "127.0.0.1"
@@ -109,14 +109,24 @@ def make_handler(archive_path, port, token):
             if what == "search":
                 q = qs.get("q", "")
                 order = qs.get("order") or None
-                if order not in (None, "relevance", "newest", "oldest"):
+                if order == "meaning":
+                    return self.model_api(a, "meaning", qs)
+                if order not in (None,) + search.ORDERS:
                     raise ValueError("order")
                 offset = int(qs.get("offset", 0))
-                rows = search.search(con, q, limit=100, offset=offset, order=order)
-                return self.send(200, {"total": search.count(con, q) if not offset else None, "rows": rows})
+                if offset:
+                    rows = search.search(con, q, limit=100, offset=offset, order=order,
+                                         relax=qs.get("relaxed") == "1")
+                    return self.send(200, {"rows": rows})
+                return self.send(200, search.find(con, q, limit=100, order=order))
             if what == "message" and len(parts) == 2:
                 v = view.message_view(a, parts[1])
-                return self.send(200, v) if v else self.send(404, {"error": "no such message"})
+                if not v:
+                    return self.send(404, {"error": "no such message"})
+                history.record(con, v["hash"], "web")
+                return self.send(200, v)
+            if what in ("meaning", "ask", "topics", "questions"):
+                return self.model_api(a, what, qs)
             if what == "people":
                 order = qs.get("order", "messages")
                 return self.send(200, search.people(con, qs.get("q", ""), limit=500, order=order))
@@ -142,6 +152,26 @@ def make_handler(archive_path, port, token):
                     return self.send(404, {"error": "no such message"})
                 return self.download("%s.eml" % parts[1][:12], a.rebuild_copy(row[0]))
             return self.send(404, {"error": "not found"})
+
+        def model_api(self, a, what, qs):
+            from . import meaning, model
+            try:
+                if what == "meaning":
+                    text, filters = search.split_filters(qs.get("q", ""))
+                    if not text:
+                        raise ValueError("write what you are looking for, not only filters")
+                    rows = meaning.find_by_meaning(a, text, filters=filters, limit=100)
+                    return self.send(200, {"rows": rows, "total": len(rows), "relaxed": False})
+                if what == "ask":
+                    q = qs.get("q", "").strip()
+                    if not q:
+                        raise ValueError("empty question")
+                    return self.send(200, meaning.ask(a, q, filters=qs.get("filters", "")))
+                if what == "topics":
+                    return self.send(200, meaning.topics(a.con))
+                return self.send(200, meaning.past_questions(a.con))
+            except model.ModelError as err:
+                return self.send(503, {"error": str(err)})
 
         def download(self, filename, data):
             safe = "".join(c if c.isalnum() or c in "._- " else "_" for c in filename)[:150] or "attachment"

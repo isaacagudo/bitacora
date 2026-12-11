@@ -13,7 +13,10 @@
   <nav>
     <button data-tab="mail" class="on">Mail</button>
     <button data-tab="people">People</button>
+    <button data-tab="recent" title="Messages you opened, most recent first">Recent</button>
     <button data-tab="lists">Lists</button>
+    <button data-tab="topics">Topics</button>
+    <button data-tab="ask">Ask</button>
   </nav>
   <form id="searchform">
     <input id="q" type="search" autocomplete="off" spellcheck="false"
@@ -22,6 +25,8 @@
       <option value="">best first</option>
       <option value="newest">newest first</option>
       <option value="oldest">oldest first</option>
+      <option value="seen">recently opened first</option>
+      <option value="meaning">closest in meaning</option>
     </select>
   </form>
   <button id="helpbtn" title="Search syntax">?</button>
@@ -32,8 +37,18 @@
   <code>subject:</code>, <code>file:</code> attachment names (also inside zips), <code>list:</code>,
   <code>has:attachment</code> <code>has:pdf</code> <code>has:zip</code> <code>has:image</code>,
   <code>after:2003-03</code> <code>before:2004</code> <code>year:2003</code>, <code>in:Inbox</code>,
-  <code>is:deleted</code> <code>is:duplicate</code> <code>is:doubtful-date</code> <code>is:reply</code>.
+  <code>is:deleted</code> <code>is:duplicate</code> <code>is:doubtful-date</code> <code>is:reply</code>
+  <code>is:seen</code>. Messages you opened recently come first among equally good matches.
   "Who first wrote to me about…": search and choose <em>oldest first</em>.</p>
+</section>
+<section id="ask" hidden>
+  <form id="askform">
+    <input id="question" type="text" autocomplete="off"
+           placeholder="Ask: who first wrote to me about the trip? why did I get this invoice? the PDF about…">
+    <input id="askfilters" type="text" autocomplete="off" placeholder="only among: from:ana after:2003 (optional)">
+    <button type="submit">Ask</button>
+  </form>
+  <div id="answer"></div>
 </section>
 <main>
   <section id="left">

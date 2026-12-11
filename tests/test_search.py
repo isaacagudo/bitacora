@@ -92,7 +92,7 @@ def test_schema_1_archive_gains_the_new_tables(tmp_path, tree):
     a.set_meta("schema_version", 1)
     a.close()
     b = Archive(str(tmp_path / "a"))
-    assert b.get_meta("schema_version") == "2"
+    assert b.get_meta("schema_version") == "3"
     assert search.index(b) == 3
     b.close()
     ro = Archive.read_only(str(tmp_path / "a"))

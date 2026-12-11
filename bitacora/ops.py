@@ -199,6 +199,11 @@ def backup(archive, dest):
     with out:
         archive.con.backup(out)
     out.close()
+    state = sqlite3.connect(os.path.join(dest, ".state-tmp"))
+    with state:
+        archive.con.backup(state, name="st")
+    state.close()
+    os.replace(os.path.join(dest, ".state-tmp"), os.path.join(dest, "state.db"))
     copied = skipped = 0
     for h, stored in archive.con.execute("SELECT hash, stored FROM blobs").fetchall():
         src = archive.blob_path(h)

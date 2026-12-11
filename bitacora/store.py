@@ -13,7 +13,7 @@ import sys
 import tempfile
 import zlib
 
-SCHEMA_VERSION = 2   # 2: search index, people, lists (milestone 2)
+SCHEMA_VERSION = 3   # 2: search index, people, lists; 3: vectors and topics
 DB_NAME = "bitacora.db"
 
 SCHEMA = """
@@ -180,8 +180,10 @@ class Archive:
         v = self.get_meta("schema_version")
         if v is not None and int(v) > SCHEMA_VERSION:
             sys.exit("Archive %s was created by a newer bitacora (schema %s)." % (self.path, v))
-        from . import search
-        search.setup(self.con)              # schema 2 tables; an archive of schema 1 just gains them
+        from . import history, meaning, search
+        search.setup(self.con)              # schema 2 and 3 tables: an older archive just gains them
+        meaning.setup(self.con)
+        history.attach(self.con, self.path)
         if v is None or int(v) < SCHEMA_VERSION:
             self.set_meta("schema_version", SCHEMA_VERSION)
             self.con.commit()
@@ -194,6 +196,8 @@ class Archive:
         a.path = os.path.abspath(os.path.expanduser(path))
         a.db_path = os.path.join(a.path, DB_NAME)
         a.con = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(a.db_path), uri=True)
+        from . import history
+        history.attach(a.con, a.path)       # the one file it writes: what was opened (ADR 0005)
         return a
 
     # ---------------------------------------------------------------- meta

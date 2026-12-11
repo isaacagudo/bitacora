@@ -41,3 +41,16 @@ a { color: var(--accent); }
 a.link { cursor: pointer; text-decoration: underline; }
 table { border-collapse: collapse; width: 100%; }
 td, th { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line); }
+.tag.seen { color: var(--accent); border-color: var(--accent); }
+#ask { padding: 10px 16px; border-bottom: 1px solid var(--line); max-height: 60vh; overflow-y: auto; }
+#askform { display: flex; gap: 6px; }
+#askform input { padding: 6px 10px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg);
+                 color: var(--fg); font-size: 14px; }
+#question { flex: 3; }
+#askfilters { flex: 1; }
+#askform button { border: 1px solid var(--accent); background: var(--sel); color: var(--fg); border-radius: 6px;
+                  padding: 4px 14px; cursor: pointer; }
+.answer { white-space: pre-wrap; margin: 10px 0; font-size: 15px; }
+.cite { color: var(--accent); cursor: pointer; font-weight: 600; }
+.sources div { cursor: pointer; padding: 2px 0; }
+.sources .uncited { color: var(--muted); }

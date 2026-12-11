@@ -20,7 +20,9 @@ messages it used. It never connects to a mail server or to any other service (AD
 
 ```
 <archive>/bitacora.db        SQLite: sources, messages, copies, skeletons, blobs, attachments, attachment_members,
-                             search_fts + search_ids, people, lists
+                             search_fts + search_ids, people, lists, vectors, topics, topic_members
+<archive>/state.db           what the owner opened and asked (ADR 0005), kept apart so the web page reads the archive
+                             read-only
 <archive>/blobs/ab/cd/<hash> attachment contents, one file per distinct content (raw or zlib)
 ```
 
@@ -36,6 +38,8 @@ messages it used. It never connects to a mail server or to any other service (AD
 | `search_fts`, `search_ids` | full-text index (FTS5) of each visible message: subject, people, text, attachment names |
 | `people` | address seen in From, To or Cc: name, messages sent and received, first and last date, owner or not |
 | `lists` | mailing list (List-Id): messages, senders, first and last date |
+| `vectors` | one vector per visible message, with the embedding model that made it (ADR 0006) |
+| `topics`, `topic_members` | topic groups (k-means over the vectors) and which message is in which |
 
 The schema version is in `meta.schema_version` (`SCHEMA_VERSION` in `bitacora/store.py`).
 
@@ -91,7 +95,31 @@ Query syntax (also in `bitacora search --help` and behind the "?" in the web pag
 | `is:deleted` `is:duplicate` `is:doubtful-date` `is:reply` `is:undated` | state |
 | `thread:<hash>` | the whole thread of a message |
 
-Order: best first (BM25), newest first, or oldest first, which answers "who first wrote to me about…".
+Order: best first (BM25, with recently opened messages first among equals, ADR 0005), newest first, oldest first
+(which answers "who first wrote to me about…"), recently opened first, or closest in meaning (ADR 0006). When no
+message has all the words, those with some of them are shown, with a note.
+
+## The local model (ADR 0006)
+
+`bitacora/model.py` is the only module that calls a model server: Ollama or an OpenAI-compatible API, at
+`127.0.0.1` unless the owner allowed another host by name. `bitacora/meaning.py` makes one vector per message
+(`embed`), searches by meaning, groups topics (`topics --build`) and answers questions (`ask`) from the messages
+found by meaning and by words, citing them as [n]. The model is a librarian over the archive, never trained on it.
+
+Typical setup on a Mac with Ollama:
+
+```
+ollama pull qwen3-embedding:0.6b
+ollama pull qwen3.5:9b
+bitacora model --test
+bitacora embed
+bitacora topics --build
+bitacora ask "¿quién me escribió por primera vez sobre el viaje?"
+```
+
+A GPU server of the owner's group with an OpenAI-compatible API (vLLM, LocalAI, Ollama…):
+`bitacora model --api openai --endpoint https://gpu.example.org --allow-remote gpu.example.org --chat <model>`
+(the endpoint without `/v1`; a key, if needed, in `BITACORA_MODEL_KEY`).
 
 The web interface listens on 127.0.0.1 only, checks the Host header, requires the secret link printed at start (a
 cookie), forbids loading anything from elsewhere (CSP), never renders mail HTML and only offers attachments as
@@ -116,6 +144,12 @@ downloads. Over ssh: `ssh -L 8770:127.0.0.1:8770 host`, then open the printed li
 | `index [--rebuild]` | bring the search index up to date (import does it) |
 | `tui [QUERY]` | text interface |
 | `web [--port N]` | local web interface on 127.0.0.1 |
+| `recent [--clear]` | messages you opened, most recent first (or forget them) |
+| `model [--endpoint URL] [--api ollama\|openai] [--embed M] [--chat M] [--allow-remote HOST] [--test]` | the model to use |
+| `embed [--limit N]` | vectors for search by meaning and topics (resumable) |
+| `topics [--build] [--k N] [--name]` | topic groups |
+| `ask QUESTION [--filters Q]` | an answer from the archive, citing its messages |
+| `search --meaning TEXT [FILTERS]` | messages closest in meaning |
 
 A typical way to free space on a mail server: export the old folders with the mail program, `bitacora import` them,
 `bitacora check` the export, `bitacora backup` to a second disk, and only then delete on the server, by hand.
@@ -126,12 +160,12 @@ A typical way to free space on a mail server: export the old folders with the ma
    export, verify, backup, stats.
 2. **Search** (done): SQLite FTS5 over subject, people, text and attachment names, Gmail-like filters, people and
    mailing lists; a curses text interface usable over ssh and a local web interface, on one query layer (ADR 0004).
-3. **Attachments**: text from PDF and office files for search; files inside zips; remove an attachment and keep the
+3. **Recently opened and local model** (done, ADRs 0005 and 0006): recently opened messages first, a forgiving
+   search, search by meaning, topics, questions answered with citations; Ollama or an OpenAI-compatible server,
+   local by default.
+4. **Attachments**: text from PDF and office files for search and for the model; remove an attachment and keep the
    message (with a trash period and a space panel).
-4. **Local model**: semantic search with embeddings and questions answered with citations ("why did I get this
-   mail?", "who first wrote to me about…", "find the PDF about…"), through an OpenAI-compatible endpoint that is
-   local by default; optionally a GPU server of the owner's group, opt-in.
-5. **People and topics**: one person across addresses and names, first and last contact, mailing lists, topic groups.
+5. **People**: one person across addresses and names; better topic names; a reranker for answers.
 
 Later: PST and Outlook Express `.dbx`; mailboxes inside other archive formats and disk images through archivero.
 

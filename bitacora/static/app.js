@@ -21,6 +21,11 @@ async function api(path) {
   return r.json();
 }
 
+function ago(t) {
+  const d = (Date.now() / 1000 - t) / 86400;
+  return d < 1 / 24 ? "less than an hour ago" : d < 1 ? Math.round(d * 24) + " h ago" : Math.round(d) + " days ago";
+}
+
 function day(d) { return d ? d.slice(0, 10) : "undated"; }
 function size(n) { return n > 1e6 ? (n / 1e6).toFixed(1) + " MB" : n > 1e3 ? Math.round(n / 1e3) + " kB" : n + " B"; }
 
@@ -37,13 +42,18 @@ async function runSearch(more) {
   const offset = more ? state.rows.length : 0;
   let res;
   try {
-    res = await api("search?" + new URLSearchParams({ q: state.q, order: state.order, offset }));
+    const params = { q: state.q, order: state.order, offset };
+    if (more && state.relaxed) params.relaxed = "1";
+    res = await api((state.order === "meaning" ? "meaning?" : "search?") + new URLSearchParams(params));
   } catch (e) {
     $("#count").textContent = "Search not understood: " + e.message;
     $("#results").replaceChildren();
     return;
   }
-  if (!more) { state.rows = []; state.total = res.total; state.sel = -1; $("#results").replaceChildren(); }
+  if (!more) {
+    state.rows = []; state.total = res.total; state.relaxed = res.relaxed; state.sel = -1;
+    $("#results").replaceChildren();
+  }
   for (const r of res.rows) {
     const i = state.rows.length;
     state.rows.push(r);
@@ -53,12 +63,14 @@ async function runSearch(more) {
         r.n_attachments ? el("span", { class: "tag" }, "📎 " + r.n_attachments) : null,
         r.deleted ? el("span", { class: "tag" }, "deleted") : null,
         r.date_flags ? el("span", { class: "tag warn", title: r.date_flags }, "date?") : null,
+        r.last_seen ? el("span", { class: "tag seen", title: "opened " + ago(r.last_seen) }, "seen") : null,
         el("span", { class: "date" }, day(r.date))),
       el("div", { class: "subj" }, r.subject || "(no subject)"),
       r.snippet ? el("div", { class: "snip" }, r.snippet.replace(/\s+/g, " ")) : null);
     $("#results").append(li);
   }
-  $("#count").textContent = state.total + " messages" + (state.q ? " for " + state.q : "");
+  $("#count").textContent = state.total + " messages" + (state.q ? " for " + state.q : "") +
+    (state.relaxed ? " (no message has all the words: these have some of them)" : "");
   $("#more").hidden = state.rows.length >= state.total;
 }
 
@@ -139,6 +151,52 @@ async function showLists() {
   $("#right").replaceChildren(el("h2", {}, "Mailing lists"), t);
 }
 
+async function showTopics() {
+  let rows;
+  try { rows = await api("topics"); } catch (e) { $("#right").replaceChildren(el("p", {}, e.message)); return; }
+  const t = el("table", {}, el("tr", {}, el("th", {}, "Topic"), el("th", {}, "Messages"), el("th", {}, "First"),
+    el("th", {}, "Last"), el("th", {}, "Words")));
+  for (const x of rows) {
+    t.append(el("tr", {}, el("td", {}, el("a", { class: "link", onclick: () => searchFor("topic:" + x.id) }, x.label)),
+      el("td", {}, x.n), el("td", {}, day(x.first)), el("td", {}, day(x.last)), el("td", { class: "muted" }, x.words)));
+  }
+  $("#right").replaceChildren(el("h2", {}, "Topics"),
+    rows.length ? t : el("p", { class: "muted" }, "No topics yet: run bitacora embed, then bitacora topics --build."));
+}
+
+function withCitations(text, sources) {
+  // The answer as text nodes, with [n] turned into links to the message it cites.
+  const out = el("div", { class: "answer" });
+  const byN = Object.fromEntries(sources.map((s) => [s.n, s]));
+  let last = 0;
+  for (const m of text.matchAll(/\[(\d+)\]/g)) {
+    out.append(text.slice(last, m.index));
+    const s = byN[m[1]];
+    out.append(s ? el("span", { class: "cite", title: (s.subject || "") + " · " + day(s.date),
+      onclick: () => showMessage(s.hash) }, m[0]) : m[0]);
+    last = m.index + m[0].length;
+  }
+  out.append(text.slice(last));
+  return out;
+}
+
+async function runAsk() {
+  const q = $("#question").value.trim();
+  if (!q) return;
+  const box = $("#answer");
+  box.replaceChildren(el("p", { class: "muted" }, "Looking for the messages and asking the model…"));
+  let res;
+  try {
+    res = await api("ask?" + new URLSearchParams({ q, filters: $("#askfilters").value.trim() }));
+  } catch (e) { box.replaceChildren(el("p", { class: "warn" }, e.message)); return; }
+  const src = el("div", { class: "sources" }, el("strong", {}, "Sources"));
+  for (const s of res.sources) {
+    src.append(el("div", { class: s.cited ? "" : "uncited", onclick: () => showMessage(s.hash) },
+      "[" + s.n + "] " + day(s.date) + " · " + (s.sender_name || s.sender || "-") + " · " + (s.subject || "(no subject)")));
+  }
+  box.replaceChildren(withCitations(res.answer, res.sources), src);
+}
+
 function setTab(tab) {
   const q = $("#q");
   if (state.tab === "mail" && tab !== "mail") state.mailQ = q.value;
@@ -149,20 +207,26 @@ function setTab(tab) {
   }
   state.tab = tab;
   for (const b of document.querySelectorAll("nav button")) b.classList.toggle("on", b.dataset.tab === tab);
+  if ($("#ask")) $("#ask").hidden = tab !== "ask";
   $("#left").hidden = tab !== "mail";
+  if (tab === "ask") { $("#left").hidden = true; $("#question").focus(); }
+  if (tab === "topics") showTopics();
   if (tab === "people") showPeople($("#q").value.trim());
   if (tab === "lists") showLists();
 }
 
 document.addEventListener("DOMContentLoaded", async () => {
   state.mailHint = $("#q").placeholder;
-  for (const b of document.querySelectorAll("nav button")) b.addEventListener("click", () => setTab(b.dataset.tab));
+  for (const b of document.querySelectorAll("nav button")) {
+    b.addEventListener("click", () => b.dataset.tab === "recent" ? searchFor("is:seen", "seen") : setTab(b.dataset.tab));
+  }
   $("#searchform").addEventListener("submit", (e) => {
     e.preventDefault();
     if (state.tab === "people") showPeople($("#q").value.trim()); else { setTab("mail"); runSearch(); }
   });
   $("#order").addEventListener("change", () => state.tab === "mail" ? runSearch() : setTab(state.tab));
   $("#more").addEventListener("click", () => runSearch(true));
+  $("#askform").addEventListener("submit", (e) => { e.preventDefault(); runAsk(); });
   $("#helpbtn").addEventListener("click", () => { $("#help").hidden = !$("#help").hidden; });
   document.addEventListener("keydown", (e) => {
     if (e.target.tagName === "INPUT" || e.target.tagName === "SELECT") {

@@ -7,8 +7,9 @@ sent and which ones really answer each other. It never changes the mailboxes it 
 no IMAP, no cloud, no telemetry.
 
 It finds mail by words (accents ignored), people, mailing lists, attachments (also files inside attached zips),
-dates and state, from the command line, from a text interface that works over ssh, or from a local web page.
-Questions to a local model and topic groups come in the next milestones (see [docs/DESIGN.md](docs/DESIGN.md)).
+dates and state, from the command line, from a text interface that works over ssh, or from a local web page;
+what you opened recently comes first. With a local model (Ollama, or a server you allow) it also finds mail by
+meaning, groups it by topic and answers questions citing the messages it used. See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Install
 
@@ -34,7 +35,24 @@ bitacora --archive ~/bitacora search --order oldest informe has:pdf
 bitacora --archive ~/bitacora people
 bitacora --archive ~/bitacora tui
 bitacora --archive ~/bitacora web
+bitacora --archive ~/bitacora recent
 ```
+
+With a local model ([Ollama](https://ollama.com), models changeable with `bitacora model`):
+
+```
+ollama pull qwen3-embedding:0.6b
+ollama pull qwen3.5:9b
+pip install 'bitacora[model]'
+bitacora --archive ~/bitacora model --test
+bitacora --archive ~/bitacora embed
+bitacora --archive ~/bitacora topics --build
+bitacora --archive ~/bitacora ask "who first wrote to me about the trip?"
+bitacora --archive ~/bitacora search --meaning "invoice for the flat" after:2003
+```
+
+The model is only asked about the excerpts of the messages a question needs, and only at 127.0.0.1 unless you
+allow another host by name ([ADR 0006](docs/adr/0006-local-model-as-librarian.md)). It is never trained on your mail.
 
 Set `BITACORA_ARCHIVE` to skip `--archive`. With an [archivero](https://github.com/isaacagudo/archivero) inventory,
 `bitacora import --inventory inventory.db` reads the mailboxes it found (the inventory is opened read-only).
@@ -46,8 +64,8 @@ the export (exit status 0 means every message is in the archive), make a backup,
 `has:attachment`/`has:pdf`/`has:zip`, `after:`, `before:`, `year:`, `in:Inbox`, `is:deleted` and more
 (`bitacora search --help`); `--order oldest` answers "who first wrote to me about…".
 
-`tui` is a text interface (keys on the bottom line: `/` search, Enter open, `t` thread, `f` all mail with the
-sender, `p` people, `l` lists, `o` order, `q` back). `web` serves a local page on 127.0.0.1 and prints a secret
+`tui` is a text interface (keys on the bottom line: `/` search, `m` by meaning, `a` ask, Enter open, `t` thread,
+`f` all mail with the sender, `r` recently opened, `p` people, `l` lists, `T` topics, `o` order, `q` back). `web` serves a local page on 127.0.0.1 and prints a secret
 link to open; from another computer use `ssh -L 8770:127.0.0.1:8770 host` and open the same link. Neither shows
 mail HTML (it is turned into text, so no remote image or tracker is ever loaded); see
 [ADR 0004](docs/adr/0004-search-and-local-interfaces.md).

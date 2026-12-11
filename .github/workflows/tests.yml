@@ -18,11 +18,15 @@ jobs:
     timeout-minutes: 15
     strategy:
       matrix:
-        python: ["3.10", "3.13"]
+        include:
+          - python: "3.10"
+            extra: ""
+          - python: "3.13"
+            extra: "numpy"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
         with:
           python-version: ${{ matrix.python }}
-      - run: pip install -q pytest
+      - run: pip install -q pytest ${{ matrix.extra }}
       - run: python -m pytest -q

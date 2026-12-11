@@ -6,15 +6,17 @@ Screens: a list of messages (a search), one message, people, mailing lists. Keys
 import curses
 import textwrap
 
-from . import search, view
+from . import history, search, view
 
 HELP = {
-    "list": "/ search  Enter open  o order  p people  l lists  q back",
+    "list": "/ search  m by meaning  a ask  Enter open  o order  r recent  p people  l lists  T topics  q back",
+    "answer": "↑↓ choose a source  Enter open it  a ask again  q back",
+    "topics": "Enter its mail  q back",
     "message": "↑↓ scroll  t thread  f mail with sender  q back",
     "people": "/ filter  Enter their mail (oldest first)  o order  q back",
     "lists": "Enter its mail  q back",
 }
-ORDERS = ("relevance", "newest", "oldest")
+ORDERS = ("relevance", "newest", "oldest", "seen")
 PEOPLE_ORDERS = ("messages", "first", "last", "name")
 
 
@@ -87,34 +89,45 @@ class ListScreen(Screen):
     kind = "list"
     PAGE = 300
 
-    def __init__(self, app, query, order=None, label=None):
+    def __init__(self, app, query, order=None, label=None, rows=None):
         super().__init__(app)
         self.query, self.order, self.label = query, order, label
-        self.load()
+        self.fixed = rows is not None
+        if self.fixed:
+            self.items, self.total, self.relaxed, self.error = rows, len(rows), False, None
+        else:
+            self.load()
 
     def load(self):
+        if self.fixed:
+            return
         try:
-            self.items = search.search(self.app.con, self.query, limit=self.PAGE, order=self.order)
-            self.total = search.count(self.app.con, self.query)
+            res = search.find(self.app.con, self.query, limit=self.PAGE, order=self.order)
+            self.items, self.total, self.relaxed = res["rows"], res["total"], res["relaxed"]
             self.error = None
         except Exception as err:
-            self.items, self.total, self.error = [], 0, str(err)
+            self.items, self.total, self.relaxed, self.error = [], 0, False, str(err)
 
     def rows(self):
-        if self.pos >= len(self.items) - 20 and len(self.items) < self.total:
+        if not self.fixed and self.pos >= len(self.items) - 20 and len(self.items) < self.total:
             self.items += search.search(self.app.con, self.query, limit=self.PAGE, offset=len(self.items),
-                                        order=self.order)
+                                        order=self.order, relax=self.relaxed)
         return self.items
 
     def title(self):
-        order = self.order or ("relevance" if search.parse_query(self.query)[0] else "newest")
+        if self.fixed:
+            return " bitácora · %s · %d messages" % (self.label, self.total)
+        order = self.order or ("relevance" if search.has_words(self.query) else "newest")
         if self.error:
             return " bitácora · %s · not understood: %s" % (self.query, self.error)
-        return " bitácora · %s · %d messages · %s" % (self.label or self.query or "all mail", self.total, order)
+        some = " (none has all the words: these have some)" if self.relaxed else ""
+        return " bitácora · %s · %d messages%s · %s" % (self.label or self.query or "all mail", self.total, some,
+                                                        order)
 
     def line(self, r, w):
         who = r["sender_name"] or r["sender"] or "-"
-        mark = ("@" if r["n_attachments"] else " ") + ("x" if r["deleted"] else " ")
+        mark = ("@" if r["n_attachments"] else " ") + ("x" if r["deleted"] else " ") + ("*" if r["last_seen"]
+                                                                                          else " ")
         return " %-10s  %-22.22s %s %s" % ((r["date"] or "undated")[:10], who, mark, r["subject"] or "(no subject)")
 
     def key(self, k):
@@ -126,8 +139,8 @@ class ListScreen(Screen):
             q = self.app.ask("Search: ", self.query)
             if q is not None:
                 self.app.push(ListScreen(self.app, q))
-        elif k == "o":
-            cur = self.order or ("relevance" if search.parse_query(self.query)[0] else "newest")
+        elif k == "o" and not self.fixed:
+            cur = self.order or ("relevance" if search.has_words(self.query) else "newest")
             self.order = ORDERS[(ORDERS.index(cur) + 1) % len(ORDERS)]
             self.pos = self.top = 0
             self.load()
@@ -143,6 +156,7 @@ class MessageScreen(Screen):
         super().__init__(app)
         self.h = h
         self.v = view.message_view(app.archive, h)
+        history.record(app.con, h, "tui")
         self.width = None
         self.lines = []
 
@@ -281,6 +295,77 @@ class ListsScreen(Screen):
         return False
 
 
+class AnswerScreen(Screen):
+    kind = "answer"
+
+    def __init__(self, app, question, res):
+        super().__init__(app)
+        self.question, self.res = question, res
+        self.width = None
+
+    def rows(self):
+        w = self.app.win.getmaxyx()[1]
+        if self.width != w:
+            self.width = w
+            lines = [("", None)]
+            for para in self.res["answer"].split("\n"):
+                lines += [(x, None) for x in (textwrap.wrap(para, w - 2) or [""])]
+            lines += [("", None), ("Sources (* = cited):", None)]
+            for src in self.res["sources"]:
+                lines.append(("%s[%d] %s  %-22.22s %s" % ("*" if src.get("cited") else " ", src["n"],
+                                                        (src["date"] or "undated")[:10],
+                                                        src["sender_name"] or src["sender"] or "-",
+                                                        src["subject"] or ""), src["hash"]))
+            self.lines = lines
+            self.pos = next((i for i, (_, h) in enumerate(lines) if h), 0)
+        return self.lines
+
+    def title(self):
+        return " Question: " + self.question
+
+    def line(self, r, w):
+        return " " + r[0]
+
+    def key(self, k):
+        if super().key(k):
+            return True
+        if k in ("\n", curses.KEY_ENTER):
+            h = self.lines[self.pos][1] if self.lines else None
+            if h:
+                self.app.push(MessageScreen(self.app, h))
+            return True
+        return False
+
+
+class TopicsScreen(Screen):
+    kind = "topics"
+
+    def __init__(self, app):
+        super().__init__(app)
+        from . import meaning
+        self.items = meaning.topics(app.con)
+
+    def rows(self):
+        return self.items
+
+    def title(self):
+        return " Topics · %d%s" % (len(self.items), "" if self.items else " · build them: bitacora embed, "
+                                                                          "then bitacora topics --build")
+
+    def line(self, t, w):
+        return " %-36.36s %6d messages  %s .. %s  %s" % (t["label"], t["n"], (t["first"] or "-")[:10],
+                                                         (t["last"] or "-")[:10], t["words"])
+
+    def key(self, k):
+        if super().key(k):
+            return True
+        if k in ("\n", curses.KEY_ENTER) and self.items:
+            t = self.items[self.pos]
+            self.app.push(ListScreen(self.app, "topic:%d" % t["id"], label="topic “%s”" % t["label"]))
+            return True
+        return False
+
+
 class App:
     def __init__(self, archive, win):
         self.archive, self.con, self.win = archive, archive.con, win
@@ -315,6 +400,24 @@ class App:
         finally:
             curses.curs_set(0)
 
+    def model_action(self, k):
+        from . import meaning, model
+        q = self.ask("Ask: " if k == "a" else "By meaning (filters allowed): ")
+        if not q:
+            return
+        h, w = self.win.getmaxyx()
+        _put(self.win, h - 1, 0, "Asking the model…".ljust(w - 1), curses.A_BOLD)
+        self.win.refresh()
+        try:
+            if k == "a":
+                self.push(AnswerScreen(self, q, meaning.ask(self.archive, q)))
+            else:
+                text, filters = search.split_filters(q)
+                rows = meaning.find_by_meaning(self.archive, text or q, filters=filters, limit=200)
+                self.push(ListScreen(self, q, label="closest in meaning to “%s”" % q, rows=rows))
+        except model.ModelError as err:
+            self.status = str(err)
+
     def loop(self):
         while self.stack:
             self.win.erase()
@@ -333,6 +436,12 @@ class App:
                 self.push(PeopleScreen(self))
             elif k == "l":
                 self.push(ListsScreen(self))
+            elif k == "r":
+                self.push(ListScreen(self, "is:seen", "seen", label="recently opened"))
+            elif k == "T":
+                self.push(TopicsScreen(self))
+            elif k in ("a", "m"):
+                self.model_action(k)
             elif k == "?":
                 self.status = HELP[top.kind]
 
