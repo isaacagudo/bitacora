@@ -4,7 +4,7 @@ import argparse
 import os
 import sys
 
-from . import __version__, analyze, importer, ops
+from . import __version__, analyze, importer, ops, search
 from .store import Archive
 
 DEFAULT_ARCHIVE = "~/bitacora"
@@ -33,6 +33,7 @@ def cmd_import(args):
     importer.import_sources(a, specs, force=args.force)
     merged = analyze.analyze(a.con)
     print("Analysis done (%d damaged copies merged into a better one)." % merged)
+    search.index(a, quiet=False)
     a.close()
 
 
@@ -40,6 +41,79 @@ def cmd_analyze(args):
     a = _archive(args)
     print("Analysis done (%d damaged copies merged into a better one)." % analyze.analyze(a.con))
     a.close()
+
+
+def cmd_index(args):
+    a = _archive(args)
+    if args.rebuild:
+        a.con.execute("DELETE FROM search_fts")
+        a.con.execute("DELETE FROM search_ids")
+    n = search.index(a, quiet=False)
+    print("Search index up to date (%d added)." % n)
+    a.close()
+
+
+def _line(r, width=150):
+    who = r["sender_name"] or r["sender"] or "-"
+    flags = ("@" if r["n_attachments"] else " ") + ("x" if r["deleted"] else " ")
+    return ("%-10s %-24.24s %s %s  %s" % ((r["date"] or "undated")[:10], who, flags, r["hash"][:10],
+                                          r["subject"] or "(no subject)"))[:width]
+
+
+def cmd_search(args):
+    a = _archive(args)
+    q = " ".join(args.query)
+    try:
+        rows = search.search(a.con, q, limit=args.limit, order=args.order)
+        total = search.count(a.con, q)
+    except (ValueError, Exception) as err:
+        sys.exit("Search not understood: %s" % err)
+    for r in rows:
+        print(_line(r))
+        if args.snippets and r["snippet"]:
+            print("            " + " ".join(r["snippet"].split())[:140])
+    print("%d of %d messages." % (len(rows), total))
+    a.close()
+
+
+def cmd_people(args):
+    a = _archive(args)
+    for p in search.people(a.con, args.query or "", limit=args.limit, order=args.order):
+        print("%-36.36s %-28.28s from %-5d to %-5d %s .. %s" % (p["address"], p["name"] or "", p["n_from"],
+                                                               p["n_to"], (p["first"] or "-")[:10],
+                                                               (p["last"] or "-")[:10]))
+    a.close()
+
+
+def cmd_lists(args):
+    a = _archive(args)
+    for li in search.lists(a.con):
+        print("%-50.50s %5d messages %4d senders  %s .. %s" % (li["list_id"], li["n"], li["senders"],
+                                                             (li["first"] or "-")[:10], (li["last"] or "-")[:10]))
+    a.close()
+
+
+def cmd_owner(args):
+    a = _archive(args)
+    if args.addresses:
+        a.set_meta("owner", ",".join(x.lower() for x in args.addresses))
+        search.refresh_people(a.con)
+        a.con.commit()
+    print("Owner addresses: %s" % (", ".join(search.owner_addresses(a.con)) or "(none found)"))
+    a.close()
+
+
+def cmd_tui(args):
+    from . import tui
+    a = _archive(args)
+    tui.run(a, " ".join(args.query))
+    a.close()
+
+
+def cmd_web(args):
+    from . import web
+    a = _archive(args)
+    web.serve(a, port=args.port, open_token=not args.no_token)
 
 
 def cmd_check(args):
@@ -120,6 +194,42 @@ def main(argv=None):
 
     s = sub.add_parser("analyze", help="redo dates, duplicates and threads (import does it already)")
     s.set_defaults(func=cmd_analyze)
+
+    s = sub.add_parser("index", help="bring the search index up to date (import does it already)")
+    s.add_argument("--rebuild", action="store_true", help="build it again from scratch")
+    s.set_defaults(func=cmd_index)
+
+    s = sub.add_parser("search", help="search messages; `bitacora search --help` for the syntax",
+                       description=search.__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    s.add_argument("query", nargs="*")
+    s.add_argument("--order", choices=("relevance", "newest", "oldest"),
+                   help="default: relevance with words, newest without; oldest = who wrote first")
+    s.add_argument("--limit", type=int, default=50)
+    s.add_argument("--snippets", action="store_true", help="show where the words were found")
+    s.set_defaults(func=cmd_search)
+
+    s = sub.add_parser("people", help="people in the archive, most messages first")
+    s.add_argument("query", nargs="?", help="part of a name or address")
+    s.add_argument("--order", choices=("messages", "first", "last", "name"), default="messages")
+    s.add_argument("--limit", type=int, default=100)
+    s.set_defaults(func=cmd_people)
+
+    s = sub.add_parser("lists", help="mailing lists in the archive")
+    s.set_defaults(func=cmd_lists)
+
+    s = sub.add_parser("owner", help="show or set the archive owner's addresses (left out of people)")
+    s.add_argument("addresses", nargs="*")
+    s.set_defaults(func=cmd_owner)
+
+    s = sub.add_parser("tui", help="text interface (works over ssh)")
+    s.add_argument("query", nargs="*", help="search to start with")
+    s.set_defaults(func=cmd_tui)
+
+    s = sub.add_parser("web", help="local web interface on 127.0.0.1 (over ssh: ssh -L PORT:127.0.0.1:PORT)")
+    s.add_argument("--port", type=int, default=8770)
+    s.add_argument("--no-token", action="store_true", help="do not require the secret link (any local user of "
+                                                            "this machine could then read the archive)")
+    s.set_defaults(func=cmd_web)
 
     s = sub.add_parser("check", help="is every message under these paths in the archive? (exit 1 if not)")
     s.add_argument("paths", nargs="+")

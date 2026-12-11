@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "bitacora"
-version = "0.1.0"
+version = "0.2.0"
 description = "A local, offline archive of old mail: every copy kept byte for byte, attachments stored once."
 readme = "README.md"
 requires-python = ">=3.10"
@@ -24,6 +24,9 @@ bitacora = "bitacora.cli:main"
 
 [tool.setuptools]
 packages = ["bitacora"]
+
+[tool.setuptools.package-data]
+bitacora = ["static/*"]
 
 [tool.ruff]
 line-length = 120

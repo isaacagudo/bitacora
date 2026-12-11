@@ -13,7 +13,7 @@ import sys
 import tempfile
 import zlib
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2   # 2: search index, people, lists (milestone 2)
 DB_NAME = "bitacora.db"
 
 SCHEMA = """
@@ -178,11 +178,23 @@ class Archive:
         self.con.execute("PRAGMA journal_mode=WAL")
         self.con.execute("PRAGMA synchronous=NORMAL")
         v = self.get_meta("schema_version")
-        if v is None:
+        if v is not None and int(v) > SCHEMA_VERSION:
+            sys.exit("Archive %s was created by a newer bitacora (schema %s)." % (self.path, v))
+        from . import search
+        search.setup(self.con)              # schema 2 tables; an archive of schema 1 just gains them
+        if v is None or int(v) < SCHEMA_VERSION:
             self.set_meta("schema_version", SCHEMA_VERSION)
             self.con.commit()
-        elif int(v) > SCHEMA_VERSION:
-            sys.exit("Archive %s was created by a newer bitacora (schema %s)." % (self.path, v))
+
+    @classmethod
+    def read_only(cls, path):
+        """The archive opened for reading only (the web interface opens one per thread)."""
+        import urllib.parse
+        a = cls.__new__(cls)
+        a.path = os.path.abspath(os.path.expanduser(path))
+        a.db_path = os.path.join(a.path, DB_NAME)
+        a.con = sqlite3.connect("file:%s?mode=ro" % urllib.parse.quote(a.db_path), uri=True)
+        return a
 
     # ---------------------------------------------------------------- meta
     def get_meta(self, key, default=None):

@@ -184,5 +184,8 @@ def analyze(con, cfg=None):
                     (p["copies"], p["deleted"], len(p["canon"]), sum(1 for c in p["canon"] if len(where[c]) > 1),
                      sum(1 for c in p["canon"] if c in info and info[c][1]), min(dates) if dates else None,
                      max(dates) if dates else None, mb))
+    # 7. People and mailing lists (ADR 0004).
+    from .search import refresh_people
+    refresh_people(con)
     con.commit()
     return merged

@@ -6,8 +6,9 @@ byte for byte with each attachment stored only once, and works out which message
 sent and which ones really answer each other. It never changes the mailboxes it reads, and it has no network code:
 no IMAP, no cloud, no telemetry.
 
-Search, a text interface for use over ssh, a local web interface and questions to a local model come in the next
-milestones (see [docs/DESIGN.md](docs/DESIGN.md)).
+It finds mail by words (accents ignored), people, mailing lists, attachments (also files inside attached zips),
+dates and state, from the command line, from a text interface that works over ssh, or from a local web page.
+Questions to a local model and topic groups come in the next milestones (see [docs/DESIGN.md](docs/DESIGN.md)).
 
 ## Install
 
@@ -28,6 +29,11 @@ bitacora --archive ~/bitacora check ~/exported-from-server.mbox
 bitacora --archive ~/bitacora export mbox ~/all-mail.mbox
 bitacora --archive ~/bitacora backup /media/backup-disk/bitacora
 bitacora --archive ~/bitacora verify
+bitacora --archive ~/bitacora search cena from:ana after:2003
+bitacora --archive ~/bitacora search --order oldest informe has:pdf
+bitacora --archive ~/bitacora people
+bitacora --archive ~/bitacora tui
+bitacora --archive ~/bitacora web
 ```
 
 Set `BITACORA_ARCHIVE` to skip `--archive`. With an [archivero](https://github.com/isaacagudo/archivero) inventory,
@@ -35,6 +41,16 @@ Set `BITACORA_ARCHIVE` to skip `--archive`. With an [archivero](https://github.c
 
 `check` is meant for freeing space on a mail server: export the folders with your mail program, import them, check
 the export (exit status 0 means every message is in the archive), make a backup, and only then delete on the server.
+
+`search` understands words and `"phrases"`, `-word`, `from:`, `to:`, `with:`, `subject:`, `file:`, `list:`,
+`has:attachment`/`has:pdf`/`has:zip`, `after:`, `before:`, `year:`, `in:Inbox`, `is:deleted` and more
+(`bitacora search --help`); `--order oldest` answers "who first wrote to me about…".
+
+`tui` is a text interface (keys on the bottom line: `/` search, Enter open, `t` thread, `f` all mail with the
+sender, `p` people, `l` lists, `o` order, `q` back). `web` serves a local page on 127.0.0.1 and prints a secret
+link to open; from another computer use `ssh -L 8770:127.0.0.1:8770 host` and open the same link. Neither shows
+mail HTML (it is turned into text, so no remote image or tracker is ever loaded); see
+[ADR 0004](docs/adr/0004-search-and-local-interfaces.md).
 
 `stats` prints numbers only (no names, addresses, subjects or paths), so its output can be shared.
 

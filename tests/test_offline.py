@@ -1,4 +1,5 @@
-"""bitácora never connects anywhere (ADR 0001): no module may import a networking library."""
+"""bitácora never connects anywhere (ADR 0001): no module may import a networking library. The one exception is
+web.py, the local web interface (ADR 0004), which may use http.server and must listen on the loopback address."""
 
 import ast
 import os
@@ -24,6 +25,9 @@ def _imports(path):
             yield "__import__"
 
 
+ALLOWED = {"web.py": {"http", "http.server"}}
+
+
 def test_no_network_imports():
     root = os.path.dirname(bitacora.__file__)
     bad = []
@@ -31,6 +35,15 @@ def test_no_network_imports():
         for f in files:
             if f.endswith(".py"):
                 for name in _imports(os.path.join(d, f)):
+                    if name in ALLOWED.get(f, ()):
+                        continue
                     if name == "__import__" or any(name == x or name.startswith(x + ".") for x in FORBIDDEN):
                         bad.append((f, name))
     assert not bad
+
+
+def test_web_listens_on_loopback_only():
+    from bitacora import web
+    assert web.HOST == "127.0.0.1"
+    src = open(web.__file__, encoding="utf-8").read()
+    assert src.count("ThreadingHTTPServer(") == 1 and "ThreadingHTTPServer((HOST, port)" in src

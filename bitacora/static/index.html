@@ -1,0 +1,47 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>bitácora</title>
+<link rel="stylesheet" href="/style.css">
+<script src="/app.js" defer></script>
+</head>
+<body>
+<header>
+  <strong class="brand">bitácora</strong>
+  <nav>
+    <button data-tab="mail" class="on">Mail</button>
+    <button data-tab="people">People</button>
+    <button data-tab="lists">Lists</button>
+  </nav>
+  <form id="searchform">
+    <input id="q" type="search" autocomplete="off" spellcheck="false"
+           placeholder="Search: words, &quot;a phrase&quot;, from:ana, has:pdf, after:2003, list:…  ( / )">
+    <select id="order" title="Order">
+      <option value="">best first</option>
+      <option value="newest">newest first</option>
+      <option value="oldest">oldest first</option>
+    </select>
+  </form>
+  <button id="helpbtn" title="Search syntax">?</button>
+</header>
+<section id="help" hidden>
+  <p><code>word</code> <code>"exact phrase"</code> <code>-word</code> anywhere (accents and case ignored; long words
+  also match longer ones). <code>from:</code> <code>to:</code> <code>with:</code> address or name,
+  <code>subject:</code>, <code>file:</code> attachment names (also inside zips), <code>list:</code>,
+  <code>has:attachment</code> <code>has:pdf</code> <code>has:zip</code> <code>has:image</code>,
+  <code>after:2003-03</code> <code>before:2004</code> <code>year:2003</code>, <code>in:Inbox</code>,
+  <code>is:deleted</code> <code>is:duplicate</code> <code>is:doubtful-date</code> <code>is:reply</code>.
+  "Who first wrote to me about…": search and choose <em>oldest first</em>.</p>
+</section>
+<main>
+  <section id="left">
+    <div id="count" class="muted"></div>
+    <ol id="results"></ol>
+    <button id="more" hidden>More</button>
+  </section>
+  <article id="right"><p class="muted" id="summary"></p></article>
+</main>
+</body>
+</html>
