@@ -307,9 +307,121 @@ def cmd_show(args):
                          "ORDER BY c.deleted, coalesce(c.damage,'')<>'' LIMIT 2", (args.hash + "%",)).fetchall()
     if not rows:
         sys.exit("No message with a hash starting %s" % args.hash)
-    sys.stdout.buffer.write(a.rebuild_copy(rows[0][0]))
+    if args.original:
+        try:
+            data = a.original_copy(rows[0][0])
+        except KeyError:
+            sys.exit("An attachment of this message was purged: the original cannot be rebuilt any more.")
+    else:
+        data, edited = a.message_bytes(rows[0][0])
+        if edited:
+            print("(some attachments were removed and are shown as a note; --original while they are in the trash)",
+                  file=sys.stderr)
+    sys.stdout.buffer.write(data)
     h = a.con.execute("SELECT hash FROM copies WHERE skeleton=? LIMIT 1", (rows[0][0],)).fetchone()[0]
     history.record(a.con, h, "cli")
+    a.close()
+
+
+def _blobs(con, prefixes):
+    out = []
+    for w in prefixes:
+        rows = con.execute("SELECT DISTINCT hash FROM attachments WHERE hash LIKE ? UNION "
+                           "SELECT blob FROM removals WHERE blob LIKE ?", (w.lower() + "%", w.lower() + "%")).fetchall()
+        if len(rows) != 1:
+            sys.exit("%s matches %d attachments: give more of the hash." % (w, len(rows)))
+        out.append(rows[0][0])
+    return out
+
+
+def cmd_remove(args):
+    from . import detach, model
+    a = _archive(args)
+    larger = search._size_bound(args.larger, ">=")[1] if args.larger else 0
+    q = " ".join(args.query)
+    if args.blob:
+        blobs, selected = _blobs(a.con, args.blob), None
+    elif q:
+        selected = [r["hash"] for r in search.search(a.con, q, limit=10_000_000)]
+        blobs = detach.blobs_of_messages(a.con, selected, larger, args.kind)
+    else:
+        sys.exit("Say what to remove: a search (e.g. 'has:pdf before:2005 attachment:>2M') or --blob HASH.")
+    p = detach.plan(a.con, blobs, selected, everywhere=args.everywhere)
+    detach.print_plan(p)
+    if not p["count"]:
+        a.close()
+        return
+    if not args.yes:
+        print("Nothing removed yet. Run again with --yes to remove them (to the trash for %d days, then deleted)." %
+              detach.trash_days(a.con))
+        a.close()
+        return
+    todo = [d["blob"] for d in p["items"] if d["state"] == "ok"]
+    try:
+        res = detach.remove(a, todo, action="detach" if args.detach else "delete", to=args.detach,
+                            replace=args.replace, quiet=False)
+    except (ValueError, model.ModelError) as err:
+        sys.exit(str(err))
+    from .space import human
+    print("Removed %d attachments; %s will be freed when the trash is purged (bitacora purge)." % (
+        res["removed"], human(res["frees"])))
+    for blob, why in res["errors"]:
+        print("  NOT removed %s: %s" % (blob[:12], why))
+    a.close()
+    sys.exit(1 if res["errors"] else 0)
+
+
+def cmd_trash(args):
+    from . import detach
+    from .space import human
+    a = _archive(args)
+    if args.save_to:
+        a.set_meta("detach_dir", os.path.abspath(os.path.expanduser(args.save_to)))
+        a.con.commit()
+        print("Attachments removed with \"save a copy\" in the web or text interface go to %s." %
+              a.get_meta("detach_dir"))
+    if args.days is not None:
+        a.set_meta("trash_days", max(0, args.days))
+        a.con.commit()
+        print("Removed attachments now stay %d days in the trash (removals already made keep their date)." % args.days)
+    rows = detach.trash(a.con)
+    for d in rows:
+        state = "deleted %s" % detach._date(d["purged_at"]) if d["purged_at"] else \
+            "in the trash until %s" % detach._date(d["purge_after"])
+        print("%s %10s  %-44.44s %-8s %-28s %s%s" % (d["blob"][:12], human(d["size"]), d["filename"] or "-",
+                                                    d["replace"], state, d["action"],
+                                                    " -> %s" % d["saved_to"] if d["saved_to"] else ""))
+    t = detach.totals(a.con)
+    print("In the trash: %d (%s on disk); deleted: %d." % (t["in_trash"], human(t["in_trash_stored"]),
+                                                           t["removed"] - t["in_trash"]))
+    a.close()
+
+
+def cmd_restore(args):
+    from . import detach
+    a = _archive(args)
+    blobs = [r[0] for r in a.con.execute("SELECT blob FROM removals" + ("" if args.all else " WHERE 0"))]
+    blobs += _blobs(a.con, args.blob)
+    if not blobs:
+        sys.exit("Say which: attachment hashes (see `bitacora trash`) or --all.")
+    done, problems = detach.restore(a, blobs, source=args.source)
+    print("Restored %d attachments." % done)
+    for blob, why in problems:
+        print("  not restored %s: %s" % (blob[:12], why))
+    a.close()
+    sys.exit(1 if problems else 0)
+
+
+def cmd_purge(args):
+    from . import detach
+    from .space import human
+    a = _archive(args)
+    if args.now and not args.yes:
+        t = detach.totals(a.con)
+        sys.exit("This deletes all %d attachments in the trash (%s) for good. Add --yes to do it." % (
+            t["in_trash"], human(t["in_trash_stored"])))
+    n, freed = detach.purge(a, now=args.now)
+    print("Deleted %d attachments from the trash, %s freed." % (n, human(freed)))
     a.close()
 
 
@@ -444,8 +556,38 @@ def main(argv=None):
     s = sub.add_parser("sources", help="list what was read, with counts")
     s.set_defaults(func=cmd_sources)
 
-    s = sub.add_parser("show", help="print a stored message exactly as it was read")
+    s = sub.add_parser("remove", help="remove attachments and keep the mail: shows what it would do; --yes does it")
+    s.add_argument("query", nargs="*", help="a search: attachments of the messages it finds")
+    s.add_argument("--blob", action="append", default=[], metavar="HASH", help="this attachment (from `space`)")
+    s.add_argument("--larger", metavar="SIZE", help="only attachments of at least this size (e.g. 2M)")
+    s.add_argument("--kind", help="only attachments of this kind: pdf, image, office, zip, message or an extension")
+    s.add_argument("--everywhere", action="store_true", help="also when other messages carry the same attachment")
+    s.add_argument("--detach", metavar="DIR", help="save each one to this folder first (read back and checked)")
+    s.add_argument("--replace", choices=("note", "extract", "summary"), default="note",
+                   help="what stays in its place: a note, the note and its text, or also a summary by the model")
+    s.add_argument("--yes", action="store_true", help="do it")
+    s.set_defaults(func=cmd_remove)
+
+    s = sub.add_parser("trash", help="removed attachments and how long they stay before being deleted")
+    s.add_argument("--days", type=int, help="change the trash period (default 30 days)")
+    s.add_argument("--save-to", metavar="DIR", help="folder where the web and text interfaces save removed "
+                                                     "attachments when asked to keep a copy")
+    s.set_defaults(func=cmd_trash)
+
+    s = sub.add_parser("restore", help="put removed attachments back (from the trash, or --from a saved copy)")
+    s.add_argument("blob", nargs="*", help="attachment hashes (see `bitacora trash`)")
+    s.add_argument("--all", action="store_true")
+    s.add_argument("--from", dest="source", metavar="PATH", help="a file, a folder or a backup that has them")
+    s.set_defaults(func=cmd_restore)
+
+    s = sub.add_parser("purge", help="delete the attachments whose trash period is over")
+    s.add_argument("--now", action="store_true", help="all of them, now")
+    s.add_argument("--yes", action="store_true")
+    s.set_defaults(func=cmd_purge)
+
+    s = sub.add_parser("show", help="print a stored message as it was read (removed attachments as notes)")
     s.add_argument("hash", help="message hash or its first characters")
+    s.add_argument("--original", action="store_true", help="byte for byte, attachments in the trash included")
     s.set_defaults(func=cmd_show)
 
     args = p.parse_args(argv)

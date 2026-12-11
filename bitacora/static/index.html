@@ -41,7 +41,7 @@
   <code>after:2003-03</code> <code>before:2004</code> <code>year:2003</code>, <code>in:Inbox</code>,
   <code>is:deleted</code> <code>is:duplicate</code> <code>is:doubtful-date</code> <code>is:reply</code>
   <code>is:seen</code>, <code>label:Trabajo</code> (also labels inside it and the original folders),
-  <code>size:&gt;5M</code> <code>smaller:100k</code> <code>attachment:&gt;1M</code>.
+  <code>size:&gt;5M</code> <code>smaller:100k</code> <code>attachment:&gt;1M</code>, <code>has:removed</code>.
   Messages you opened recently come first among equally good matches.
   "Who first wrote to me about…": search and choose <em>oldest first</em>.</p>
 </section>
@@ -58,7 +58,9 @@
   <aside id="labelsbar"></aside>
   <section id="left">
     <div id="listhead"><span id="count" class="muted"></span>
-      <button id="labelall" title="Add or remove a label on every message of this list">Label all…</button></div>
+      <button id="labelall" title="Add or remove a label on every message of this list">Label all…</button>
+      <button id="removeall" title="Remove the attachments of these messages, keeping the mail">Remove attachments…</button></div>
+    <div id="removebox"></div>
     <ol id="results"></ol>
     <button id="more" hidden>More</button>
   </section>

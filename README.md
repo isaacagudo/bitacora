@@ -9,7 +9,9 @@ no IMAP, no cloud, no telemetry.
 It finds mail by words (accents ignored), people, mailing lists, attachments (also files inside attached zips),
 dates and state, from the command line, from a text interface that works over ssh, or from a local web page;
 what you opened recently comes first. With a local model (Ollama, or a server you allow) it also finds mail by
-meaning, groups it by topic and answers questions citing the messages it used. See [docs/DESIGN.md](docs/DESIGN.md).
+meaning, groups it by topic and answers questions citing the messages it used. It shows where the space goes and
+can take large attachments out while keeping the mail, with their text or a summary in their place and a trash
+period before anything is deleted. See [docs/DESIGN.md](docs/DESIGN.md).
 
 ## Install
 
@@ -40,6 +42,10 @@ bitacora --archive ~/bitacora search size:\>5M --order largest
 bitacora --archive ~/bitacora label add "Trabajo/Proyecto X" from:ana subject:proyecto
 bitacora --archive ~/bitacora labels
 bitacora --archive ~/bitacora space
+bitacora --archive ~/bitacora remove has:pdf before:2006 --kind pdf --larger 2M
+bitacora --archive ~/bitacora remove has:pdf before:2006 --kind pdf --larger 2M --replace extract --detach ~/old-pdfs --yes
+bitacora --archive ~/bitacora trash
+bitacora --archive ~/bitacora restore 3f9a1c22be
 ```
 
 With a local model ([Ollama](https://ollama.com), models changeable with `bitacora model`):
@@ -70,7 +76,7 @@ the export (exit status 0 means every message is in the archive), make a backup,
 (`bitacora search --help`); `--order oldest` answers "who first wrote to me about…".
 
 `tui` is a text interface (keys on the bottom line: `/` search, `m` by meaning, `a` ask, Enter open, `t` thread,
-`f` all mail with the sender, `L` labels, `e` all labels, `S` space, `r` recently opened, `p` people, `l` lists,
+`f` all mail with the sender, `L` labels, `x` remove attachments, `R` restore them, `e` all labels, `S` space, `r` recently opened, `p` people, `l` lists,
 `T` topics, `o` order, `q` back). `web` serves a local page on 127.0.0.1 and prints a secret
 link to open; from another computer use `ssh -L 8770:127.0.0.1:8770 host` and open the same link. Neither shows
 mail HTML (it is turned into text, so no remote image or tracker is ever loaded); see
@@ -80,6 +86,14 @@ Labels work as in Gmail: several per message, nested with "/" (`Trabajo/Proyecto
 found in are labels too, automatically. Own labels never change the archive. `space` (and the Space tab) shows
 where the space goes: by label and folder, sender, year and kind of attachment, and the largest attachments and
 messages ([ADR 0007](docs/adr/0007-labels-and-space.md)).
+
+`remove` takes attachments out of the archive and keeps the mail: it first shows what it would free and which
+messages carry each attachment, and only removes with `--yes`. In its place each message gets a short text
+attachment that says what it was and, with `--replace extract` or `--replace summary`, its text or a summary by the
+local model, which search still finds. `--detach DIR` saves a checked copy first. Removed attachments wait in the
+trash (30 days) and `restore` puts them back; `purge` deletes them for good, and `restore --from` can still bring one
+back from a saved copy or a backup. The web page (Remove… on an attachment, the Space tab, a search) and the text
+interface (`x`, `R`) do the same ([ADR 0008](docs/adr/0008-remove-attachments-keep-mail.md)).
 
 `stats` prints numbers only (no names, addresses, subjects or paths), so its output can be shared.
 

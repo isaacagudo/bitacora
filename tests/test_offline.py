@@ -1,7 +1,8 @@
 """bitácora never connects anywhere on its own (ADR 0001): no module may import a networking library. The
 exceptions are web.py, the local web interface (ADR 0004), which may use http.server and must listen on the
-loopback address, and model.py, the client of the configured model (ADR 0006), which refuses any host other than
-this machine unless the owner allowed that host by name."""
+loopback address, extract.py, which may run the local program pdftotext to read PDFs (ADR 0008), and model.py,
+the client of the configured model (ADR 0006), which refuses any host other than this machine unless the owner
+allowed that host by name."""
 
 import ast
 import os
@@ -27,7 +28,7 @@ def _imports(path):
             yield "__import__"
 
 
-ALLOWED = {"web.py": {"http", "http.server"}, "model.py": {"http", "http.client"}}
+ALLOWED = {"web.py": {"http", "http.server"}, "model.py": {"http", "http.client"}, "extract.py": {"subprocess"}}
 
 
 def test_no_network_imports():
@@ -64,3 +65,15 @@ def test_model_refuses_other_hosts_unless_allowed():
     model.Client(dict(cfg, endpoint="https://gpu.example.org", allow_remote="gpu.example.org"))
     with pytest.raises(model.ModelError):
         model.Client(dict(cfg, endpoint="https://other.example.org", allow_remote="gpu.example.org"))
+
+
+def test_extract_runs_only_pdftotext():
+    """extract.py may start one local program, pdftotext (poppler), to read PDFs (ADR 0008): a fixed argument list,
+    no shell, found with shutil.which, its input a private temporary file."""
+    import re
+    from bitacora import extract
+    src = open(extract.__file__, encoding="utf-8").read()
+    assert src.count("subprocess.") == 3          # run, TimeoutExpired, DEVNULL
+    assert src.count("subprocess.run(") == 1 and "shell=" not in src
+    assert re.search(r'shutil\.which\("pdftotext"\)', src)
+    assert re.search(r'subprocess\.run\(\[exe, "-q", "-enc", "UTF-8", path, "-"\]', src)

@@ -117,7 +117,7 @@ def export_mbox(archive, out, **sel):
     expected = []
     with f:
         for h, date, sender, skel in _selection(archive.con, **sel):
-            data = archive.rebuild_copy(skel)
+            data = archive.message_bytes(skel)[0]
             eol = b"\r\n" if data.endswith(b"\r\n") else b"\n"
             f.write(_from_line(sender, date))
             f.write(_quote(data))
@@ -145,7 +145,7 @@ def export_eml(archive, out_dir, **sel):
     for h, date, sender, skel in _selection(archive.con, **sel):
         stamp = date.replace("-", "").replace(":", "").replace(" ", "_") if date else "undated"
         path = os.path.join(out_dir, "%s_%s.eml" % (stamp, h[:12]))
-        data = archive.rebuild_copy(skel)
+        data = archive.message_bytes(skel)[0]
         f, tmp = _new_file(path)
         with f:
             f.write(data)
@@ -161,29 +161,44 @@ def export_eml(archive, out_dir, **sel):
 
 # ---------------------------------------------------------------- verify
 def verify(archive, quiet=False):
-    """Rebuild every stored copy and read every blob; returns the number of problems."""
+    """Rebuild every stored copy and read every blob; returns the number of problems.
+
+    A copy whose attachments were removed (ADR 0008) is still rebuilt byte for byte while they are in the trash;
+    once they are purged, the rest of the copy (its skeleton) is checked against its hash instead."""
+    from .skeleton import blake as _blake
     con = archive.con
     bad_blobs = []
+    removed = dict(con.execute("SELECT blob, purged_at FROM removals").fetchall())
     rows = con.execute("SELECT hash FROM blobs").fetchall()
     for i, (h,) in enumerate(rows, 1):
-        data = archive.get_blob(h)
+        data = archive.get_blob(h, trash=h in removed)
         if data is None or message.blake(data) != h:
             bad_blobs.append(h)
     bad = set(bad_blobs)
-    bad_copies = 0
+    bad_copies = trimmed = 0
     n = 0
     for skel, raw_hash, count in con.execute(
             "SELECT skeleton, raw_hash, count(*) FROM copies GROUP BY skeleton, raw_hash").fetchall():
         n += 1
         try:
-            data = archive.rebuild_copy(skel, missing=lambda h: b"")
+            data = archive.original_copy(skel)
+        except KeyError:            # an attachment was purged: check what is left
+            row = con.execute("SELECT data FROM skeletons WHERE hash=?", (skel,)).fetchone()
+            import zlib
+            if row is not None and _blake(zlib.decompress(row[0])) == skel:
+                trimmed += count
+                continue
+            data = None
         except Exception:
             data = None
         if data is None or message.blake(data) != raw_hash:
             bad_copies += count
     copies = con.execute("SELECT count(*) FROM copies").fetchone()[0]
-    print("Attachments stored: %d, unreadable or changed: %d" % (len(rows), len(bad)))
+    in_trash = sum(1 for v in removed.values() if not v)
+    print("Attachments stored: %d (in the trash: %d), unreadable or changed: %d" % (len(rows), in_trash, len(bad)))
     print("Copies: %d (%d distinct), not rebuilt byte for byte: %d" % (copies, n, bad_copies))
+    if trimmed:
+        print("Copies with removed attachments: %d (the rest of each message checked)" % trimmed)
     problems = len(bad) + bad_copies
     print("Archive OK." if not problems else "PROBLEMS FOUND: restore the archive from a backup.")
     return problems
@@ -213,9 +228,18 @@ def backup(archive, dest):
     state.close()
     os.replace(os.path.join(dest, ".state-tmp"), os.path.join(dest, "state.db"))
     copied = skipped = 0
+    removed = dict(archive.con.execute("SELECT blob, purged_at FROM removals").fetchall())
     for h, stored in archive.con.execute("SELECT hash, stored FROM blobs").fetchall():
         src = archive.blob_path(h)
         dst = os.path.join(dest, "blobs", h[:2], h[2:4], h)
+        if h in removed:            # in the trash here: in the trash there too (moved, never deleted)
+            src, dst = archive.trash_path(h), os.path.join(dest, "trash", h)
+            old = os.path.join(dest, "blobs", h[:2], h[2:4], h)
+            if os.path.exists(old) and not os.path.exists(dst):
+                os.makedirs(os.path.dirname(dst), exist_ok=True)
+                os.replace(old, dst)
+            if not os.path.exists(src):
+                src = archive.blob_path(h)
         if os.path.exists(dst) and os.path.getsize(dst) == stored:
             skipped += 1
             continue
@@ -230,6 +254,12 @@ def backup(archive, dest):
             os.unlink(final + suffix)
     os.replace(tmp, final)
     print("Backup in %s: database copied, attachments copied %d, already there %d." % (dest, copied, skipped))
+    held = lambda h: os.path.exists(os.path.join(dest, "trash", h)) or \
+        os.path.exists(os.path.join(dest, "blobs", h[:2], h[2:4], h))  # noqa: E731
+    stale = [h for h, purged in removed.items() if purged and held(h)]
+    if stale:
+        print("The backup still holds %d attachments purged here; they stay until you delete %s/trash and the "
+              "matching files yourself (bitacora never deletes in a backup)." % (len(stale), dest))
     b = Archive(dest)
     try:
         return verify(b)

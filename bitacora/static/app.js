@@ -171,9 +171,19 @@ async function showMessage(hash) {
   if (v.attachments.length) {
     const box = el("div", { class: "box" }, el("strong", {}, "Attachments"));
     for (const a of v.attachments) {
+      const info = (a.kind || a.mime) + ", " + size(a.size) + (a.truncated ? ", cut short" : "");
+      if (a.removed) {
+        box.append(removedRow(a, () => showMessage(v.hash)));
+        continue;
+      }
       const row = el("div", {},
         el("a", { href: "/api/attachment/" + v.hash + "/" + a.part }, a.filename || "attachment " + a.part),
-        " ", el("span", { class: "muted" }, (a.kind || a.mime) + ", " + size(a.size) + (a.truncated ? ", cut short" : "")));
+        " ", el("span", { class: "muted" }, info));
+      if (a.stored === "blob") {
+        row.append(" ", el("button", { class: "small", title: "Remove it from the archive and keep the mail",
+          onclick: () => row.after(removePanel({ blobs: [a.hash] }, a.filename || "this attachment", v.detach_dir,
+            () => showMessage(v.hash))) }, "Remove…"));
+      }
       box.append(row);
       for (const m of a.members) box.append(el("div", { class: "muted" }, "    " + m.inner_path));
     }
@@ -183,6 +193,65 @@ async function showMessage(hash) {
   for (const c of v.where) copies.append(el("div", {}, c.path + " " + c.locator + (c.deleted ? " · deleted" : "") +
     (c.damage ? " · damaged: " + c.damage : "")));
   right.append(copies);
+}
+
+function removedRow(a, refresh) {
+  const r = a.removed;
+  const when = r.purged_at ? "deleted " + new Date(r.purged_at * 1000).toISOString().slice(0, 10) :
+    "in the trash until " + new Date(r.purge_after * 1000).toISOString().slice(0, 10);
+  const row = el("div", { class: "removed" },
+    el("span", { class: "strike" }, a.filename || "attachment " + a.part), " ",
+    el("span", { class: "muted" }, (a.kind || a.mime) + ", " + size(a.size) + " · removed · " + when +
+      (r.saved_to ? " · saved to " + r.saved_to : "")));
+  if (!r.purged_at) {
+    row.append(" ", el("button", { class: "small", onclick: async () => {
+      await post("restore", { blobs: [r.blob] }); refresh();
+    } }, "Restore"));
+  }
+  if (r.summary) row.append(el("div", { class: "summary" }, el("strong", {}, "Summary: "), r.summary));
+  if (r.extract) {
+    row.append(el("details", {}, el("summary", {}, "Text of the attachment (" + r.extract.length + " characters)"),
+      el("pre", { class: "text" }, r.extract)));
+  }
+  return row;
+}
+
+// The removal panel: says what removing would free and touch (a dry run), then removes on confirmation.
+function removePanel(target, what, detachDir, done) {
+  const panel = el("div", { class: "box removepanel" }, el("div", { class: "muted" }, "Checking…"));
+  const choice = el("select", {},
+    el("option", { value: "extract" }, "keep its text in its place"),
+    el("option", { value: "summary" }, "keep a summary by the local model and its text"),
+    el("option", { value: "note" }, "keep only a note (name, size, date)"));
+  const save = el("input", { type: "checkbox" });
+  (async () => {
+    let p;
+    try { p = await post("remove", Object.assign({ dry_run: true }, target)); } catch (e) {
+      panel.replaceChildren(el("div", { class: "warn" }, e.message)); return;
+    }
+    const shared = p.items.filter((x) => x.state === "shared").length;
+    const lines = [el("strong", {}, "Remove " + what + "?"),
+      el("div", {}, p.count + " attachment(s), " + size(p.size) + " (" + size(p.frees) + " on disk), from " +
+        p.messages + " message(s). The mail stays; the file goes to the trash for " + p.trash_days +
+        " days and can be restored until then.")];
+    if (shared) lines.push(el("div", { class: "warn" }, shared + " attachment(s) also in messages outside this " +
+      "search are left out."));
+    const opts = el("div", {}, "In its place: ", choice);
+    if (detachDir) opts.append(" ", el("label", {}, save, " save a copy to " + detachDir));
+    const go = el("button", { class: "danger", onclick: async () => {
+      go.disabled = true; go.textContent = "Removing…";
+      try {
+        const res = await post("remove", Object.assign({ dry_run: false, replace: choice.value,
+          action: save.checked ? "detach" : "delete" }, target));
+        panel.replaceChildren(el("div", {}, "Removed " + res.removed + " attachment(s)" +
+          (res.errors.length ? "; not removed: " + res.errors.map((x) => x[1]).join("; ") : ".")));
+        if (done) setTimeout(done, 600);
+      } catch (e) { panel.replaceChildren(el("div", { class: "warn" }, e.message)); }
+    } }, "Remove");
+    const cancel = el("button", { class: "small", onclick: () => panel.remove() }, "Cancel");
+    panel.replaceChildren(...lines, opts, el("div", {}, p.count ? go : null, " ", cancel));
+  })();
+  return panel;
 }
 
 async function showPeople(q) {
@@ -269,6 +338,7 @@ function table(headers, rows, onclick) {
 
 async function showSpace() {
   const r = await api("space");
+  state.detachDir = (await api("trash")).detach_dir;
   const t = r.totals;
   const right = $("#right");
   right.replaceChildren(el("h2", {}, "Space"),
@@ -292,21 +362,67 @@ async function showSpace() {
       r.kinds.map((x) => [x.kind, x.n, size(x.size), x.distinct, size(x.distinct_size)]),
       (row) => searchFor("has:" + row[0], "largest")),
     el("h3", {}, "Largest attachments"),
-    table(["File", "Kind", "Size", "In messages"], r.largest_attachments.map((x) => [x.filename || "-", x.kind || "",
-      size(x.size), x.messages])),
+    el("p", { class: "muted" }, "Remove one to free its space: the mail stays, with its text or a summary in place " +
+      "of the file. Removed attachments wait in the trash before being deleted."),
+    largestTable(r.largest_attachments),
+    trashBox(r),
     el("h3", {}, "Attachments sent more than once (stored once here)"),
     table(["File", "Size", "Times", "Saved"], r.repeated_attachments.map((x) => [x.filename || "-", size(x.size), x.messages,
       size(x.saved)])),
     el("h3", {}, "Largest messages"),
-    table(["Subject", "Date", "From", "Size", "Attachments"], r.largest_messages.map((x) => [x.subject || "(no subject)",
-      day(x.date), x.sender_name || x.sender || "-", size(x.size), x.n_attachments])));
-  // open a message from the largest messages table
-  const rows = right.querySelectorAll("table:last-of-type tr");
-  r.largest_messages.forEach((x, i) => {
-    const td = rows[i + 1] && rows[i + 1].firstChild;
-    if (td) { td.replaceChildren(el("a", { class: "link", onclick: () => { setTab("mail"); showMessage(x.hash); } },
-      x.subject || "(no subject)")); }
+    messagesTable(r.largest_messages));
+}
+
+function messagesTable(items) {
+  const t = el("table", {}, el("tr", {}, ...["Subject", "Date", "From", "Size", "Attachments"].map((h) => el("th", {}, h))));
+  for (const x of items) {
+    t.append(el("tr", {}, el("td", {}, el("a", { class: "link", onclick: () => { setTab("mail"); showMessage(x.hash); } },
+      x.subject || "(no subject)")), el("td", {}, day(x.date)), el("td", {}, x.sender_name || x.sender || "-"),
+      el("td", { class: "num" }, size(x.size)), el("td", { class: "num" }, x.n_attachments)));
+  }
+  return t;
+}
+
+function largestTable(items) {
+  const t = el("table", {}, el("tr", {}, ...["File", "Kind", "Size", "In messages", ""].map((h) => el("th", {}, h))));
+  for (const x of items) {
+    const tr = el("tr", {}, el("td", {}, el("a", { class: "link", onclick: () => { setTab("mail"); showMessage(x.message); } },
+      x.filename || "-")), el("td", {}, x.kind || ""), el("td", { class: "num" }, size(x.size)),
+      el("td", { class: "num" }, x.messages));
+    tr.append(el("td", {}, el("button", { class: "small", onclick: () => {
+      const cell = el("td", { colspan: "5" });
+      const row = el("tr", {}, cell);
+      cell.append(removePanel({ blobs: [x.hash] }, x.filename || "this attachment", state.detachDir, showSpace));
+      tr.after(row);
+    } }, "Remove…")));
+    t.append(tr);
+  }
+  return t;
+}
+
+function trashBox(r) {
+  const t = r.totals;
+  const box = el("div", {}, el("h3", {}, "Removed attachments"));
+  if (!t.removed) { box.append(el("p", { class: "muted" }, "None yet.")); return box; }
+  box.append(el("p", {}, t.removed + " removed, " + size(t.removed_size) + ". In the trash: " + t.in_trash + " (" +
+    size(t.in_trash_stored) + " still on disk until purged with bitacora purge). ",
+    el("a", { class: "link", onclick: () => searchFor("has:removed", "largest") }, "Messages with removed attachments")));
+  box.append(table(["File", "Size", "In its place", "State", ""], r.trash.map((x) => [x.filename || "-", size(x.size),
+    x.replace, x.purged_at ? "deleted" : "in the trash until " + new Date(x.purge_after * 1000).toISOString().slice(0, 10),
+    ""])));
+  const rows = box.querySelectorAll("tr");
+  r.trash.forEach((x, i) => {
+    const tr = rows[i + 1];
+    if (!tr) return;
+    tr.firstChild.replaceChildren(el("a", { class: "link", onclick: () => { setTab("mail"); showMessage(x.message); } },
+      x.filename || "-"));
+    if (!x.purged_at) {
+      tr.lastChild.append(el("button", { class: "small", onclick: async () => {
+        await post("restore", { blobs: [x.blob] }); showSpace();
+      } }, "Restore"));
+    }
   });
+  return box;
 }
 
 function setTab(tab) {
@@ -353,6 +469,13 @@ document.addEventListener("DOMContentLoaded", async () => {
       { query: state.q, relaxed: state.relaxed };
     const res = await changeLabels(target, add, remove);
     if (res) $("#count").textContent += " · labels changed on " + res.messages + " messages";
+  });
+  $("#removeall").addEventListener("click", async () => {
+    const target = state.order === "meaning" ? null : { query: state.q, relaxed: state.relaxed };
+    if (!target) { $("#removebox").replaceChildren(el("div", { class: "warn" }, "Use a normal search for this.")); return; }
+    const dir = (await api("trash")).detach_dir;
+    $("#removebox").replaceChildren(removePanel(target, "the attachments of these " + state.total + " messages", dir,
+      () => { $("#removebox").replaceChildren(); runSearch(); }));
   });
   loadLabels();
   $("#helpbtn").addEventListener("click", () => { $("#help").hidden = !$("#help").hidden; });

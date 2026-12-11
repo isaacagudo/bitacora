@@ -395,4 +395,7 @@ def import_sources(archive, specs, cfg=None, force=False, quiet=False):
             print("\r" + " " * 72 + "\r", end="", file=sys.stderr)
         print("Read %d messages (%.1f MB) in %.0f s: %d new; attachments stored %.1f MB, message text %.1f MB." % (
             ix.n, ix.bytes / 1e6, time.time() - t0, ix.new, ix.blob_bytes / 1e6, ix.skel_bytes / 1e6))
+        if getattr(archive, "removed_seen", 0):
+            print("%d attachments you removed were found again and stay removed (bitacora restore to bring one back)."
+                  % archive.removed_seen)
     return ix

@@ -24,6 +24,7 @@ messages it used. It never connects to a mail server or to any other service (AD
 <archive>/state.db           what the owner opened and asked (ADR 0005) and their own labels (ADR 0007), kept apart so
                              the web page reads the archive read-only
 <archive>/blobs/ab/cd/<hash> attachment contents, one file per distinct content (raw or zlib)
+<archive>/trash/<hash>       removed attachments until purged (ADR 0008)
 ```
 
 | Table | One row per |
@@ -40,6 +41,8 @@ messages it used. It never connects to a mail server or to any other service (AD
 | `lists` | mailing list (List-Id): messages, senders, first and last date |
 | `vectors` | one vector per visible message, with the embedding model that made it (ADR 0006) |
 | `topics`, `topic_members` | topic groups (k-means over the vectors) and which message is in which |
+| `removals` | attachment removed from the archive: what it was, saved where, what stands in its place, trash dates |
+| `attachment_text` | text extracted from an attachment, or its summary by the model; searched with its messages |
 
 The schema version is in `meta.schema_version` (`SCHEMA_VERSION` in `bitacora/store.py`).
 
@@ -110,6 +113,19 @@ the space goes, by label and folder, sender, year and kind of attachment, plus t
 and the attachments sent more than once. Both are in the command line (`labels`, `label`, `space`), the text
 interface (`L`, `e`, `S`) and the web page (labels column, chips, "Label all…", Space tab).
 
+## Removing attachments (ADR 0008)
+
+`bitacora/detach.py` removes attachments and keeps the mail: a plan first (size freed, every message that carries
+each one; a search leaves out attachments also in other messages unless `--everywhere`), then the text
+(`bitacora/extract.py`: text, HTML, office files, forwarded messages, zip listings, PDFs through `pdftotext` or a
+basic reader) or a summary by the model, an optional checked copy in a folder, and the file moves to `trash/`.
+Skeletons never change: `Archive.message_bytes` rebuilds a copy with each removed attachment replaced by a
+`<name>.txt` part carrying an `X-Bitacora-Removed` header, its description, summary and text; `original_copy` gives
+the bytes as read while the attachment is in the trash. `purge` deletes after the trash period; `restore` brings an
+attachment back from the trash, or after a purge from any file with the same content. `verify` and `backup` know the
+trash. In the interfaces: Remove…/Restore on each attachment, on the largest attachments and for a search (web), `x`
+and `R` (text interface).
+
 ## The local model (ADR 0006)
 
 `bitacora/model.py` is the only module that calls a model server: Ollama or an OpenAI-compatible API, at
@@ -148,7 +164,7 @@ downloads. Over ssh: `ssh -L 8770:127.0.0.1:8770 host`, then open the printed li
 | `backup DIR` | copy the database (SQLite backup) and the attachments not there yet, then verify the copy |
 | `stats` | numbers only: sources, copies, duplicates, damage, dates, threads, attachments, space |
 | `sources` | what was read, with counts and date range |
-| `show HASH` | print a stored message exactly as it was read |
+| `show HASH [--original]` | print a stored message as it was read (removed attachments as notes; `--original` from the trash) |
 | `search QUERY` | messages matching the query (`--order`, `--snippets`, `--limit`) |
 | `people [TEXT]` / `lists` | people (most messages, or `--order first`) and mailing lists |
 | `owner [ADDRESS...]` | show or set the archive owner's addresses |
@@ -164,6 +180,10 @@ downloads. Over ssh: `ssh -L 8770:127.0.0.1:8770 host`, then open the printed li
 | `labels [--own]` | labels and folders with messages and size |
 | `label add\|remove NAME QUERY` / `label rename OLD NEW` | own labels, on every message of a search |
 | `space [--top N]` | where the space goes |
+| `remove QUERY \| --blob HASH [--kind K] [--larger SIZE] [--everywhere] [--detach DIR] [--replace note\|extract\|summary] [--yes]` | remove attachments and keep the mail (a plan unless `--yes`) |
+| `trash [--days N] [--save-to DIR]` | removed attachments; the trash period; the folder the interfaces save copies to |
+| `restore HASH... \| --all [--from PATH]` | put removed attachments back |
+| `purge [--now --yes]` | delete the attachments whose trash period is over |
 
 A typical way to free space on a mail server: export the old folders with the mail program, `bitacora import` them,
 `bitacora check` the export, `bitacora backup` to a second disk, and only then delete on the server, by hand.
@@ -178,8 +198,9 @@ A typical way to free space on a mail server: export the old folders with the ma
    search, search by meaning, topics, questions answered with citations; Ollama or an OpenAI-compatible server,
    local by default.
 4. **Labels and space** (done, ADR 0007): Gmail-like labels (own and folder), sizes, filters by size, space audit.
-5. **Attachments**: text from PDF and office files for search and for the model; remove an attachment and keep the
-   message (with a trash period), guided by the space audit.
+5. **Attachments** (done, ADR 0008): remove an attachment and keep the message, with its text or a summary by the
+   model in its place, a checked copy in a folder if asked, a trash period and restore, guided by the space audit.
+   Next: index the text of every attachment, not only removed ones.
 6. **People**: one person across addresses and names; better topic names; a reranker for answers.
 
 Later: PST and Outlook Express `.dbx`; mailboxes inside other archive formats and disk images through archivero.

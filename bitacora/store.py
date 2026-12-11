@@ -3,6 +3,7 @@
 Layout:
     <archive>/bitacora.db
     <archive>/blobs/ab/cd/<blake2b-160 hex>     decoded attachment content, raw or zlib (see blobs.codec)
+    <archive>/trash/<blake2b-160 hex>           a removed attachment, until it is purged (ADR 0008)
 
 Nothing outside the archive folder is ever written.
 """
@@ -13,7 +14,7 @@ import sys
 import tempfile
 import zlib
 
-SCHEMA_VERSION = 3   # 2: search index, people, lists; 3: vectors and topics
+SCHEMA_VERSION = 4   # 2: search index, people, lists; 3: vectors and topics; 4: removed attachments
 DB_NAME = "bitacora.db"
 
 SCHEMA = """
@@ -180,9 +181,10 @@ class Archive:
         v = self.get_meta("schema_version")
         if v is not None and int(v) > SCHEMA_VERSION:
             sys.exit("Archive %s was created by a newer bitacora (schema %s)." % (self.path, v))
-        from . import history, meaning, search
-        search.setup(self.con)              # schema 2 and 3 tables: an older archive just gains them
+        from . import detach, history, meaning, search
+        search.setup(self.con)              # schema 2, 3 and 4 tables: an older archive just gains them
         meaning.setup(self.con)
+        detach.setup(self.con)
         history.attach(self.con, self.path)
         if v is None or int(v) < SCHEMA_VERSION:
             self.set_meta("schema_version", SCHEMA_VERSION)
@@ -216,8 +218,15 @@ class Archive:
     def has_blob(self, h):
         return self.con.execute("SELECT 1 FROM blobs WHERE hash=?", (h,)).fetchone() is not None
 
+    def trash_path(self, h):
+        return os.path.join(self.path, "trash", h)
+
     def put_blob(self, h, data, kind=None):
-        """Store decoded content once. Returns the bytes written (0 if it was already there)."""
+        """Store decoded content once. Returns the bytes written (0 if it was already there, or if it was removed:
+        a removed attachment found again in another mailbox stays removed; ADR 0008)."""
+        if self.con.execute("SELECT 1 FROM removals WHERE blob=?", (h,)).fetchone():
+            self.removed_seen = getattr(self, "removed_seen", 0) + 1
+            return 0
         if self.has_blob(h) and os.path.exists(self.blob_path(h)):
             return 0
         codec, payload = "raw", data
@@ -242,12 +251,16 @@ class Archive:
                          (h, len(data), len(payload), codec, kind))
         return len(payload)
 
-    def get_blob(self, h):
+    def get_blob(self, h, trash=False):
+        """The decoded content, or None if it is not stored (or removed; with trash=True, read from the trash too)."""
         row = self.con.execute("SELECT codec FROM blobs WHERE hash=?", (h,)).fetchone()
         if row is None:
             return None
+        path = self.blob_path(h)
+        if trash and not os.path.exists(path):
+            path = self.trash_path(h)
         try:
-            with open(self.blob_path(h), "rb") as f:
+            with open(path, "rb") as f:
                 payload = f.read()
         except FileNotFoundError:
             return None
@@ -274,6 +287,36 @@ class Archive:
         data = zlib.decompress(row[1])
         return rebuild(data, self.get_blob, missing) if row[0] else data
 
+    def original_copy(self, skeleton_hash):
+        """The bytes as they were read, also for a copy whose attachments are in the trash (ADR 0008).
+        None if the skeleton is not there; KeyError if an attachment was purged."""
+        from .skeleton import rebuild
+        row = self.con.execute("SELECT split, data FROM skeletons WHERE hash=?", (skeleton_hash,)).fetchone()
+        if row is None:
+            return None
+        data = zlib.decompress(row[1])
+        return rebuild(data, lambda h: self.get_blob(h, trash=True)) if row[0] else data
+
+    def message_bytes(self, skeleton_hash):
+        """(bytes, edited) of a stored copy as the interfaces and exports give it: byte for byte as it was read,
+        or, when some of its attachments were removed, with each one replaced by a short text attachment that says
+        what it was and holds its extract or summary (ADR 0008). None if the skeleton is not there."""
+        from . import detach
+        from .skeleton import blob_refs, rebuild, rebuild_edited
+        row = self.con.execute("SELECT split, data FROM skeletons WHERE hash=?", (skeleton_hash,)).fetchone()
+        if row is None:
+            return None, False
+        data = zlib.decompress(row[1])
+        if not row[0]:
+            return data, False
+        repl = detach.replacements(self.con, blob_refs(data))
+        if not repl:
+            return rebuild(data, self.get_blob, lambda h: b""), False
+        return rebuild_edited(data, self.get_blob, repl), True
+
     def close(self):
-        self.con.commit()
+        try:
+            self.con.commit()
+        except sqlite3.ProgrammingError:     # already closed
+            return
         self.con.close()

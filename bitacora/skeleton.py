@@ -164,3 +164,74 @@ def rebuild(skeleton, get_blob, missing=None):
         eol = b"\r\n" if m.group(3) == b"crlf" else b"\n"
         return _encode(data, int(m.group(2)), eol) + bytes.fromhex(m.group(4).decode())
     return MARK_RE.sub(put, skeleton)
+
+
+# ---------------------------------------------------------------- copies with removed attachments (ADR 0008)
+def _part_headers(skel, body_start):
+    """(start, end, eol) of the headers of the MIME entity whose body starts at body_start, or None.
+
+    The headers of an entity begin after a boundary line, after the blank line that ends the headers of the
+    message/rfc822 part holding it, or at the start of the message; they contain no blank line."""
+    if skel.endswith(b"\r\n\r\n", 0, body_start):
+        end, eol = body_start - 2, b"\r\n"
+    elif skel.endswith(b"\n\n", 0, body_start):
+        end, eol = body_start - 1, b"\n"
+    else:
+        return None
+    start = 0
+    blank = max(skel.rfind(b"\n\n", 0, end), skel.rfind(b"\n\r\n", 0, end))
+    if blank >= 0:
+        start = skel.index(b"\n", blank + 1) + 1
+    delim = skel.rfind(b"\n--", 0, end)
+    if delim >= 0:
+        nl = skel.find(b"\n", delim + 1)
+        if 0 <= nl < end:
+            start = max(start, nl + 1)
+    return start, end, eol
+
+
+DROPPED_HEADERS = (b"content-type", b"content-disposition", b"content-transfer-encoding")
+
+
+def _rewrite_headers(block, eol, new):
+    """The header block with Content-Type, Content-Disposition and Content-Transfer-Encoding replaced."""
+    lines = block.split(eol)
+    if lines and lines[-1] == b"":
+        lines.pop()
+    kept, drop = [], False
+    for ln in lines:
+        if ln[:1] in (b" ", b"\t"):
+            if not drop:
+                kept.append(ln)
+            continue
+        drop = ln.split(b":", 1)[0].strip().lower() in DROPPED_HEADERS
+        if not drop:
+            kept.append(ln)
+    return eol.join(kept + list(new)) + eol
+
+
+def rebuild_edited(skeleton, get_blob, replacements):
+    """The message with each removed attachment replaced by a small text attachment.
+
+    replacements maps a blob hash to (header lines, text bytes): the headers replace the part's Content-Type,
+    Content-Disposition and Content-Transfer-Encoding, and the text is put in base64 with the line width of the
+    original. Every other attachment is put back as in rebuild()."""
+    out, pos = [], 0
+    for m in MARK_RE.finditer(skeleton):
+        h = m.group(1).decode()
+        if h not in replacements:
+            continue
+        headers, text = replacements[h]
+        eol = b"\r\n" if m.group(3) == b"crlf" else b"\n"
+        found = _part_headers(skeleton, m.start())
+        if found:
+            hs, he, heol = found
+            out.append(skeleton[pos:hs])
+            out.append(_rewrite_headers(skeleton[hs:he], heol, headers))
+            out.append(skeleton[he:m.start()])
+        else:
+            out.append(skeleton[pos:m.start()])
+        out.append(_encode(text, int(m.group(2)), eol) + bytes.fromhex(m.group(4).decode()))
+        pos = m.end()
+    out.append(skeleton[pos:])
+    return rebuild(b"".join(out), get_blob, lambda h: b"")

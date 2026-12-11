@@ -1,5 +1,6 @@
 """Local web interface (ADR 0004). The one module that opens a socket: it listens on 127.0.0.1 only, makes no
-outgoing connection, and serves the archive read-only.
+outgoing connection, and serves the archive read-only, except own labels (ADR 0007) and moving attachments to and
+from the trash (ADR 0008; deleting them for good is only done by `bitacora purge`).
 
 Safeguards: the server answers only requests addressed to 127.0.0.1 or localhost on its own port (against DNS
 rebinding); unless --no-token, a secret link printed at start sets a cookie that every request must carry (so
@@ -15,8 +16,10 @@ import secrets
 import threading
 import urllib.parse
 
-from . import history, labels, search, view
+from . import detach, history, labels, search, view
 from .store import Archive
+
+WRITE_LOCK = threading.Lock()
 
 HOST = "127.0.0.1"
 STATIC = os.path.join(os.path.dirname(__file__), "static")
@@ -103,7 +106,8 @@ def make_handler(archive_path, port, token):
                 return self.send(400, {"error": str(err)})
 
         def do_POST(self):
-            """Changes to own labels only. Besides the host and token checks, a request must be JSON with the
+            """Changes to own labels, and removing or restoring attachments (to and from the trash: deleting for good
+            is only done by `bitacora purge`). Besides the host and token checks, a request must be JSON with the
             X-Bitacora header (a page elsewhere cannot send that without the browser asking first) and, if the
             browser says where it comes from, come from this page."""
             if not self.allowed_host() or not self.has_token():
@@ -114,10 +118,13 @@ def make_handler(archive_path, port, token):
             if self.headers.get("X-Bitacora") != "1" or \
                     not (self.headers.get("Content-Type") or "").startswith("application/json"):
                 return self.send(403, {"error": "missing header"})
-            if urllib.parse.urlsplit(self.path).path != "/api/labels":
+            path = urllib.parse.urlsplit(self.path).path
+            if path not in ("/api/labels", "/api/remove", "/api/restore"):
                 return self.send(404, {"error": "not found"})
             try:
                 body = json.loads(self.rfile.read(min(int(self.headers.get("Content-Length") or 0), 1 << 20)))
+                if path != "/api/labels":
+                    return self.post_detach(path[5:], body)
                 con = arch().con
                 if "query" in body:
                     hashes = [r["hash"] for r in search.search(con, body["query"], limit=10_000_000,
@@ -129,6 +136,42 @@ def make_handler(archive_path, port, token):
                 return self.send(200, {"messages": len(hashes), "added": added, "removed": removed})
             except (ValueError, TypeError, KeyError) as err:
                 return self.send(400, {"error": str(err)})
+
+        def post_detach(self, what, body):
+            """Remove (dry_run unless "dry_run": false) or restore attachments, with a connection that may write."""
+            from . import model
+            with WRITE_LOCK:
+                a = Archive(archive_path)
+                try:
+                    con = a.con
+                    if what == "restore":
+                        done, problems = detach.restore(a, [str(b) for b in body.get("blobs", [])][:10_000])
+                        return self.send(200, {"restored": done, "problems": problems})
+                    selected = None
+                    if "query" in body:
+                        selected = [r["hash"] for r in search.search(con, body["query"], limit=10_000_000,
+                                                                     relax=bool(body.get("relaxed")))]
+                        larger = search._size_bound(str(body["larger"]), ">=")[1] if body.get("larger") else 0
+                        blobs = detach.blobs_of_messages(con, selected, larger, body.get("kind") or None)
+                    else:
+                        blobs = [str(b) for b in body.get("blobs", [])][:10_000]
+                    p = detach.plan(con, blobs, selected, everywhere=bool(body.get("everywhere")))
+                    p["detach_dir"] = a.get_meta("detach_dir")
+                    p["trash_days"] = detach.trash_days(con)
+                    if body.get("dry_run", True) is not False:
+                        return self.send(200, p)
+                    action = body.get("action", "delete")
+                    if action == "detach" and not p["detach_dir"]:
+                        raise ValueError("no folder to save to: set one with bitacora trash --save-to DIR")
+                    todo = [d["blob"] for d in p["items"] if d["state"] == "ok"]
+                    try:
+                        res = detach.remove(a, todo, action=action, to=p["detach_dir"],
+                                            replace=body.get("replace", "note"))
+                    except model.ModelError as err:
+                        return self.send(503, {"error": str(err)})
+                    return self.send(200, dict(res, plan=p))
+                finally:
+                    a.close()
 
         def api(self, parts, qs):
             a = arch()
@@ -153,9 +196,13 @@ def make_handler(archive_path, port, token):
                     return self.send(404, {"error": "no such message"})
                 history.record(con, v["hash"], "web")
                 v["labels"] = labels.of_message(con, v["hash"])
+                v["detach_dir"] = a.get_meta("detach_dir")
                 return self.send(200, v)
             if what == "labels":
                 return self.send(200, labels.all_labels(con))
+            if what == "trash":
+                return self.send(200, {"items": detach.trash(con), "totals": detach.totals(con),
+                                       "days": detach.trash_days(con), "detach_dir": a.get_meta("detach_dir")})
             if what == "space":
                 from . import space
                 return self.send(200, space.report(a))
@@ -176,7 +223,9 @@ def make_handler(archive_path, port, token):
                     "lists": one("SELECT count(*) FROM lists")})
             if what == "attachment" and len(parts) == 3:
                 got = view.attachment_bytes(a, parts[1], parts[2])
-                if not got or got[1] is None:
+                if got and got[1] is None:
+                    return self.send(410, {"error": "attachment removed from the archive (see its note)"})
+                if not got:
                     return self.send(404, {"error": "attachment not in the archive"})
                 return self.download(got[0], got[1])
             if what == "raw" and len(parts) == 2:
@@ -184,7 +233,7 @@ def make_handler(archive_path, port, token):
                                   "coalesce(damage,'')<>'' LIMIT 1", (parts[1],)).fetchone()
                 if not row:
                     return self.send(404, {"error": "no such message"})
-                return self.download("%s.eml" % parts[1][:12], a.rebuild_copy(row[0]))
+                return self.download("%s.eml" % parts[1][:12], a.message_bytes(row[0])[0])
             return self.send(404, {"error": "not found"})
 
         def model_api(self, a, what, qs):

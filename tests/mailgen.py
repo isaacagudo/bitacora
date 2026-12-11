@@ -159,3 +159,98 @@ def emlx(path, m, flags):
     plist = (b'<?xml version="1.0" encoding="UTF-8"?>\n<plist version="1.0"><dict><key>flags</key><integer>%d'
              b'</integer><key>date-received</key><real>1047632405</real></dict></plist>\n' % flags)
     write(path, b"%d\n" % len(data) + data + plist)
+
+
+# ---------------------------------------------------------------- attachments to remove (milestone 5)
+def docx(paragraphs, pad=4096):
+    body = "".join('<w:p><w:r><w:t xml:space="preserve">%s</w:t></w:r></w:p>' % p for p in paragraphs)
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w", zipfile.ZIP_DEFLATED) as z:
+        z.writestr("[Content_Types].xml", "<Types/>")
+        z.writestr("word/document.xml", '<?xml version="1.0"?><w:document xmlns:w="x"><w:body>%s</w:body>'
+                                        '</w:document>' % body)
+        z.writestr("word/media/image1.png", random.Random(5).randbytes(pad), zipfile.ZIP_STORED)
+    return buf.getvalue()
+
+
+def odt(paragraphs):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("mimetype", "application/vnd.oasis.opendocument.text")
+        z.writestr("content.xml", "<office:document-content><office:body><office:text>%s</office:text></office:body>"
+                                  "</office:document-content>" % "".join("<text:p>%s</text:p>" % p for p in paragraphs))
+    return buf.getvalue()
+
+
+def xlsx(strings):
+    buf = io.BytesIO()
+    with zipfile.ZipFile(buf, "w") as z:
+        z.writestr("xl/workbook.xml", "<workbook/>")
+        z.writestr("xl/sharedStrings.xml", "<sst>%s</sst>" % "".join("<si><t>%s</t></si>" % t for t in strings))
+    return buf.getvalue()
+
+
+def pdf(lines, pad=4096):
+    """A small valid PDF (catalog, page, Helvetica, a FlateDecode content stream) plus an image-like stream."""
+    import zlib as _z
+    content = "BT /F1 12 Tf 72 720 Td 14 TL " + " T* ".join("(%s) Tj" % ln.replace("(", "\\(").replace(")", "\\)")
+                                                            for ln in lines) + " ET"
+    flate = _z.compress(content.encode("latin-1"))
+    noise = random.Random(11).randbytes(pad)
+    objs = [b"<< /Type /Catalog /Pages 2 0 R >>",
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            b"<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Resources << /Font << /F1 4 0 R >> "
+            b"/XObject << /Im1 6 0 R >> >> /Contents 5 0 R >>",
+            b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
+            b"<< /Length %d /Filter /FlateDecode >>\nstream\n" % len(flate) + flate + b"\nendstream",
+            b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceGray /BitsPerComponent 8 "
+            b"/Length %d /Filter /DCTDecode >>\nstream\n" % len(noise) + noise + b"\nendstream"]
+    out = bytearray(b"%PDF-1.4\n")
+    offsets = []
+    for i, o in enumerate(objs, 1):
+        offsets.append(len(out))
+        out += b"%d 0 obj\n" % i + o + b"\nendobj\n"
+    xref = len(out)
+    out += b"xref\n0 %d\n0000000000 65535 f \n" % (len(objs) + 1)
+    out += b"".join(b"%010d 00000 n \n" % off for off in offsets)
+    out += b"trailer\n<< /Size %d /Root 1 0 R >>\nstartxref\n%d\n%%%%EOF\n" % (len(objs) + 1, xref)
+    return bytes(out)
+
+
+CONTRATO = docx(["Contrato de alquiler del piso de la calle Mayor.", "Cláusula tercera: la fianza es de 900 euros."])
+PLANO = pdf(["Plano de la vivienda", "Superficie util 84 metros"])
+
+
+def forward(mid, frm, to, subj, date, body, inner):
+    return ("Message-ID: <%s>\nDate: %s\nFrom: %s\nTo: %s\nSubject: %s\nMIME-Version: 1.0\n"
+            'Content-Type: multipart/mixed; boundary="OUTER"\n\n--OUTER\nContent-Type: text/plain; charset=utf-8\n\n'
+            "%s\n--OUTER\nContent-Type: message/rfc822\nContent-Disposition: attachment\n\n%s\n--OUTER--\n"
+            % (mid, date, frm, to, subj, body, inner.rstrip("\n")))
+
+
+P1 = msg("p1@example.org", "Ana Garcia <ana@example.org>", "isaac@example.net", "Contrato del piso",
+         "Mon, 3 May 2004 10:00:00 +0200", "Te mando el contrato y el plano.", rcv="Mon, 3 May 2004 10:00:09 +0200",
+         att=[("contrato.docx", CONTRATO, "application/vnd.openxmlformats-officedocument.wordprocessingml.document"),
+              ("plano.pdf", PLANO, "application/pdf")])
+P2 = msg("p2@example.org", "Ana Garcia <ana@example.org>", "isaac@example.net", "Otra vez el plano",
+         "Tue, 4 May 2004 10:00:00 +0200", "El plano otra vez.", rcv="Tue, 4 May 2004 10:00:09 +0200",
+         att=[("plano.pdf", PLANO, "application/pdf")])
+P3 = forward("p3@example.net", "Isaac <isaac@example.net>", "Pedro <pedro@example.com>", "Fwd: Contrato del piso",
+             "Wed, 5 May 2004 10:00:00 +0200", "Mira el contrato que me mando Ana.",
+             msg("p3inner@example.org", "Luis <luis@example.org>", "isaac@example.net", "Presupuesto",
+                 "Wed, 5 May 2004 09:00:00 +0200", "El presupuesto adjunto.",
+                 att=[("presupuesto.odt", odt(["Presupuesto de pintura: 1.200 euros."]) +
+                       random.Random(3).randbytes(2048), "application/vnd.oasis.opendocument.text")]))
+P4 = ("Message-ID: <p4@example.org>\nDate: Thu, 6 May 2004 10:00:00 +0200\nFrom: Escaner <scan@example.org>\n"
+      "To: isaac@example.net\nSubject: Documento escaneado\nMIME-Version: 1.0\nContent-Type: application/pdf; "
+      'name="escaneo.pdf"\nContent-Transfer-Encoding: base64\nContent-Disposition: attachment; filename="escaneo.pdf"'
+      "\n\n" + b64(pdf(["Escaneo del recibo de la luz"], pad=3000)) + "\n")
+
+
+def build_attachments(out):
+    """A mailbox for removing attachments: P1 has a docx and a PDF, P2 the same PDF, P3 forwards a message with an
+    odt, P4 (CRLF) is a message that is only a PDF."""
+    os.makedirs(out, exist_ok=True)
+    mbox(out + "/Adjuntos", [P1, P2, P3], msf=False)
+    mbox(out + "/Escaner", [P4], crlf=True, msf=False)
+    return out

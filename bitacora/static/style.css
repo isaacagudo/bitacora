@@ -62,7 +62,7 @@ td, th { text-align: left; padding: 4px 8px; border-bottom: 1px solid var(--line
 #labelsbar h3 { font-size: 11px; text-transform: uppercase; color: var(--muted); margin: 10px 10px 4px; }
 #listhead { display: flex; align-items: center; padding: 6px 12px; gap: 8px; }
 #listhead #count { flex: 1; padding: 0; }
-#labelall, .chip button, .addlabel button { background: none; border: 1px solid var(--line); color: var(--fg);
+#labelall, #removeall, .chip button, .addlabel button { background: none; border: 1px solid var(--line); color: var(--fg);
                                            border-radius: 6px; cursor: pointer; font-size: 12px; padding: 2px 8px; }
 .chips { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0; align-items: center; }
 .chip { border: 1px solid var(--accent); border-radius: 12px; padding: 1px 4px 1px 10px; font-size: 12px;
@@ -80,3 +80,13 @@ li .size { color: var(--muted); font-size: 12px; }
 #labelsbar .lab.d4 { padding-left: 66px; }
 #labelsbar .lab.d5 { padding-left: 80px; }
 #labelsbar .lab.d6 { padding-left: 94px; }
+button.small, button.danger { background: none; border: 1px solid var(--line); color: var(--fg); border-radius: 6px;
+                               cursor: pointer; font-size: 12px; padding: 1px 8px; }
+button.danger { border-color: #c0392b; color: #c0392b; padding: 3px 12px; margin-top: 6px; }
+.removepanel { background: var(--sel); }
+.removepanel select { margin: 6px 0; }
+.removed { padding: 2px 0; }
+.removed .strike { text-decoration: line-through; color: var(--muted); }
+.removed .summary { margin: 4px 0 4px 16px; white-space: pre-wrap; }
+.removed details { margin-left: 16px; }
+#removebox .box { margin: 0 12px 8px; }

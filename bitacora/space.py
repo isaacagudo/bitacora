@@ -16,7 +16,7 @@ def human(n):
 
 
 def report(archive, top=25):
-    from . import labels
+    from . import detach, labels
     con = archive.con
     one = lambda sql, *a: con.execute(sql, a).fetchone()[0] or 0  # noqa: E731
     att = "(SELECT message, sum(size) AS att, count(*) AS n FROM attachments GROUP BY message)"
@@ -34,6 +34,9 @@ def report(archive, top=25):
         "stored": one("SELECT sum(stored) FROM blobs") + one("SELECT sum(length(data)) FROM skeletons"),
         "database_file": os.path.getsize(archive.db_path) if os.path.exists(archive.db_path) else 0,
     }
+    r["totals"].update(detach.totals(con))
+    r["totals"]["stored"] -= r["totals"]["in_trash_stored"]
+    keep = " AND a.hash NOT IN (SELECT blob FROM removals)"
     r["labels"] = labels.all_labels(con)
     r["senders"] = [dict(zip(("address", "name", "n", "size", "attachments"), x)) for x in con.execute(
         "SELECT m.sender, max(m.sender_name), count(*), sum(m.size), coalesce(sum(a.att), 0) FROM messages m "
@@ -50,8 +53,8 @@ def report(archive, top=25):
     r["largest_attachments"] = [dict(zip(("hash", "filename", "kind", "size", "messages", "message"), x))
                                 for x in con.execute(
         "SELECT a.hash, max(a.filename), max(a.kind), max(a.size), count(DISTINCT a.message), min(a.message) "
-        "FROM attachments a JOIN messages m ON m.hash=a.message WHERE " + VISIBLE + " GROUP BY a.hash "
-        "ORDER BY 4 DESC LIMIT ?", (top,))]
+        "FROM attachments a JOIN messages m ON m.hash=a.message WHERE " + VISIBLE + keep + " AND a.stored='blob' "
+        "GROUP BY a.hash ORDER BY 4 DESC LIMIT ?", (top,))]
     r["largest_messages"] = [dict(zip(("hash", "date", "sender", "sender_name", "subject", "size", "n_attachments"),
                                       x)) for x in con.execute(
         "SELECT m.hash, m.date, m.sender, m.sender_name, m.subject, m.size, m.n_attachments FROM messages m WHERE "
@@ -59,7 +62,8 @@ def report(archive, top=25):
     r["repeated_attachments"] = [dict(zip(("hash", "filename", "size", "messages", "saved"), x)) for x in con.execute(
         "SELECT a.hash, max(a.filename), max(a.size), count(DISTINCT a.message), max(a.size) * "
         "(count(DISTINCT a.message) - 1) FROM attachments a JOIN messages m ON m.hash=a.message WHERE " + VISIBLE +
-        " GROUP BY a.hash HAVING count(DISTINCT a.message) > 1 ORDER BY 5 DESC LIMIT ?", (top,))]
+        keep + " GROUP BY a.hash HAVING count(DISTINCT a.message) > 1 ORDER BY 5 DESC LIMIT ?", (top,))]
+    r["trash"] = detach.trash(con)[:top]
     return r
 
 
@@ -69,6 +73,10 @@ def print_report(r):
         t["messages"], human(t["messages_size"]), t["copies"], human(t["copies_size"]), t["attachments"],
         human(t["attachments_size"]), t["distinct_attachments"], human(t["distinct_attachments_size"])))
     print("Stored by bitácora: %s (database file %s)" % (human(t["stored"]), human(t["database_file"])))
+    if t["removed"]:
+        print("Removed attachments: %d, %s (in the trash: %d, %s; already deleted: %s)" % (
+            t["removed"], human(t["removed_size"]), t["in_trash"], human(t["in_trash_stored"]),
+            human(t["purged_stored"])))
     print("\nLabels (own, then folders where the copies were found):")
     for e in r["labels"]:
         depth = e["label"].count("/")
@@ -87,10 +95,10 @@ def print_report(r):
     for e in r["kinds"]:
         print("  %-12s %7d %10s   %7d %10s" % (e["kind"], e["n"], human(e["size"]), e["distinct"],
                                               human(e["distinct_size"])))
-    print("\nLargest attachments:")
+    print("\nLargest attachments (bitacora remove --blob HASH to take one out, keeping the mail):")
     for e in r["largest_attachments"]:
         print("  %10s  %-50.50s %-8s in %d message(s)  %s" % (human(e["size"]), e["filename"] or "-", e["kind"] or "",
-                                                             e["messages"], e["message"][:10]))
+                                                             e["messages"], e["hash"][:12]))
     print("\nAttachments sent more than once (stored once here):")
     for e in r["repeated_attachments"]:
         print("  %10s x %-3d %-50.50s" % (human(e["size"]), e["messages"], e["filename"] or "-"))

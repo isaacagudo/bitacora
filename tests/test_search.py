@@ -4,7 +4,7 @@ import pytest
 from conftest import make_archive
 
 from bitacora import search
-from bitacora.store import Archive
+from bitacora.store import SCHEMA_VERSION, Archive
 
 
 @pytest.fixture
@@ -95,7 +95,7 @@ def test_schema_1_archive_gains_the_new_tables(tmp_path, tree):
     a.set_meta("schema_version", 1)
     a.close()
     b = Archive(str(tmp_path / "a"))
-    assert b.get_meta("schema_version") == "3"
+    assert b.get_meta("schema_version") == str(SCHEMA_VERSION)
     assert search.index(b) == 3              # the index was dropped with the old schema
     b.close()
     ro = Archive.read_only(str(tmp_path / "a"))

@@ -10,12 +10,13 @@ words, so "reunion" finds "reuniones"):
     subject:cena   file:informe          only in the subject / in attachment names (also inside attached zips)
     list:ofertas                         mailing list (List-Id)
     has:attachment  has:pdf  has:zip     with attachments, of a kind
+    has:removed                          with an attachment removed from the archive (ADR 0008)
     after:2003-03  before:2004  year:2003   dates (inclusive, partial dates allowed)
     label:Trabajo                        a label or any label inside it (Trabajo/Proyecto): own labels and
                                          the mail folders the copies were found in
     in:Inbox  folder:Inbox               only the mail folder of any copy
     size:>5M  larger:5M  smaller:100k    message size (k, M, G)
-    attachment:>1M                       with an attachment of that size
+    attachment:>1M                       with an attachment of that size (still stored)
     topic:3                              messages of a topic (see `bitacora topics`)
     is:deleted  is:duplicate  is:doubtful-date  is:reply  is:undated
     is:seen                              messages you opened (text or web interface)
@@ -59,6 +60,11 @@ KIND_WORDS = {"pdf": ("pdf",), "zip": ("zip", "rar", "7z", "tar", "gzip"), "imag
               "xlsx", "pptx", "odf"), "message": ("message",)}
 
 
+REMOVED = ("m.hash IN (WITH RECURSIVE up(h) AS (SELECT a.message FROM attachments a JOIN removals r ON r.blob=a.hash "
+           "UNION SELECT x.embedded_in FROM messages x JOIN up ON x.hash=up.h WHERE x.embedded_in IS NOT NULL) "
+           "SELECT h FROM up)")
+
+
 def setup(con):
     con.executescript(SCHEMA)
 
@@ -84,7 +90,7 @@ def index(archive, quiet=True):
         body = ""
         if sk:
             try:
-                msg = view.parse_raw(archive.rebuild_copy(sk[0], missing=lambda b: b""))
+                msg = view.parse_raw(archive.message_bytes(sk[0])[0])
                 body = view.body_text(msg)
                 people += " " + view.header_people(msg)
             except Exception:
@@ -92,6 +98,13 @@ def index(archive, quiet=True):
         files = " ".join(f for (f,) in con.execute(
             "SELECT filename FROM attachments WHERE message=? UNION ALL SELECT m.inner_path FROM attachments a "
             "JOIN attachment_members m ON m.archive=a.hash WHERE a.message=?", (h, h)) if f)
+        extra = [t for (t,) in con.execute(
+            "WITH RECURSIVE down(h) AS (SELECT ? UNION SELECT m.hash FROM messages m JOIN down "
+            "ON m.embedded_in=down.h) "
+            "SELECT DISTINCT t.text FROM attachments a JOIN down ON a.message=down.h JOIN attachment_text t "
+            "ON t.blob=a.hash WHERE coalesce(t.text,'')<>''", (h,))]
+        if extra:            # text extracted from attachments, or their summary (ADR 0008)
+            body = body + "\n\n" + "\n\n".join(extra)
         cur = con.execute("INSERT INTO search_ids(hash) VALUES(?)", (h,))
         con.execute("INSERT INTO search_fts(rowid, subject, people, body, files) VALUES(?,?,?,?,?)",
                     (cur.lastrowid, subject or "", people, body[:2_000_000], files))
@@ -103,6 +116,21 @@ def index(archive, quiet=True):
     if not quiet and todo:
         print("\rSearch index: %d messages added in %.0f s." % (len(todo), time.time() - t0))
     return len(todo)
+
+
+def reindex(archive, hashes):
+    """Index these messages again (their attachments were removed or restored)."""
+    con = archive.con
+    hashes = list(hashes)
+    for i in range(0, len(hashes), 500):
+        chunk = hashes[i:i + 500]
+        marks = ",".join("?" * len(chunk))
+        con.execute("DELETE FROM search_fts WHERE rowid IN (SELECT id FROM search_ids WHERE hash IN (%s))" % marks,
+                    chunk)
+        con.execute("DELETE FROM search_ids WHERE hash IN (%s)" % marks, chunk)
+    if hashes:
+        index(archive)
+    con.commit()
 
 
 # ---------------------------------------------------------------- people and lists
@@ -251,6 +279,8 @@ def parse_query(q):
             v = value.lower()
             if v in ("attachment", "attachments", "adjunto"):
                 c = "m.n_attachments > 0"
+            elif v in ("removed", "quitado"):
+                c = REMOVED
             else:
                 kinds = KIND_WORDS.get(v, (v,))
                 c = "m.hash IN (SELECT message FROM attachments WHERE kind IN (%s) OR lower(ext)=?)" % \
@@ -268,7 +298,8 @@ def parse_query(q):
         elif key in ("size", "larger", "smaller", "attachment"):
             op, n = _size_bound(value, {"larger": ">=", "smaller": "<"}.get(key, ">="))
             c = ("m.size %s ?" % op) if key != "attachment" else \
-                "m.hash IN (SELECT message FROM attachments WHERE size %s ?)" % op
+                "m.hash IN (SELECT message FROM attachments WHERE size %s ? AND " \
+                "hash NOT IN (SELECT blob FROM removals))" % op
             a = [n]
         elif key in ("in", "folder"):
             c, a = "m.hash IN (SELECT c.hash FROM copies c JOIN sources s ON s.id=c.source WHERE lower(s.folder)=?)",\

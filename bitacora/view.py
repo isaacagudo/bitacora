@@ -125,8 +125,7 @@ def message_view(archive, h):
     v["where"] = [{"path": p + ("!" + i if i else ""), "locator": loc, "folder": fo, "format": fm,
                    "deleted": bool(d), "flags": fl or "", "damage": dm or ""}
                   for _, loc, d, fl, dm, p, i, fo, fm in copies]
-    raw = archive.rebuild_copy(copies[0][0], missing=lambda bh: b"[attachment not in the archive]") if copies \
-        else None
+    raw, v["edited"] = archive.message_bytes(copies[0][0]) if copies else (None, False)
     if raw is None and v["embedded_in"]:
         v["text"] = "(forwarded inside another message: open that one)"
         v["headers"] = {}
@@ -145,7 +144,9 @@ def message_view(archive, h):
                         for r in con.execute("SELECT part, filename, mime, kind, size, hash, stored, truncated "
                                              "FROM attachments WHERE message=? ORDER BY CAST(part AS INTEGER)",
                                              (h,))]
+    from . import detach
     for a in v["attachments"]:
+        a["removed"] = detach.info(con, a["hash"]) if a["hash"] else None
         a["members"] = [dict(zip(("inner_path", "size", "encrypted"), r)) for r in con.execute(
             "SELECT inner_path, size, encrypted FROM attachment_members WHERE archive=? ORDER BY inner_path "
             "LIMIT 200", (a["hash"],))]
@@ -161,13 +162,15 @@ def attachment_bytes(archive, h, part):
     if row is None:
         return None
     filename, ah, mime = row
+    if archive.con.execute("SELECT 1 FROM removals WHERE blob=?", (ah,)).fetchone():
+        return (filename or "attachment-%s" % part), None      # removed (ADR 0008)
     data = archive.get_blob(ah)
     if data is None:          # kept inside the message: decode it from the stored copy
         sk = archive.con.execute("SELECT skeleton FROM copies WHERE hash=? LIMIT 1", (h,)).fetchone()
         if sk is None:
             return None
         from .message import _leaves
-        msg = parse_raw(archive.rebuild_copy(sk[0], missing=lambda bh: b""))
+        msg = parse_raw(archive.message_bytes(sk[0])[0])
         for n, leaf in enumerate(_leaves(msg), 1):
             if str(n) == str(part):
                 if leaf.get_content_type() == "message/rfc822":

@@ -38,6 +38,8 @@ class Fake:
         self.prompts.append(user)
         if "short name" in user:
             return "Tema de prueba"
+        if user.startswith("File: "):
+            return "<think>leo</think>Resumen de prueba: %s" % user.split("\n", 1)[0][6:]
         m = re.search(r"\[1\]\nSubject: (.*)", user)
         return "<think>hmm</think>Según el mensaje «%s» [1]." % (m.group(1) if m else "?")
 

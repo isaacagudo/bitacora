@@ -5,6 +5,7 @@ Screens: a list of messages (a search), one message, people, mailing lists. Keys
 
 import curses
 import textwrap
+import time
 
 from . import history, labels, search, view
 from .space import human
@@ -13,10 +14,10 @@ HELP = {
     "list": "/ search  m meaning  a ask  Enter open  o order  L label all  e labels  S space  r recent  p people  "
             "l lists  T topics  q back",
     "labels": "Enter its mail  o order by size/name  q back",
-    "space": "↑↓ scroll  q back",
+    "space": "↑↓ scroll  x remove an attachment (by its hash)  q back",
     "answer": "↑↓ choose a source  Enter open it  a ask again  q back",
     "topics": "Enter its mail  q back",
-    "message": "↑↓ scroll  t thread  f mail with sender  L labels  q back",
+    "message": "↑↓ scroll  t thread  f mail with sender  L labels  x remove attachments  R restore them  q back",
     "people": "/ filter  Enter their mail (oldest first)  o order  q back",
     "lists": "Enter its mail  q back",
 }
@@ -197,8 +198,21 @@ class MessageScreen(Screen):
         if v["attachments"]:
             out += ["", "Attachments:"]
             for a in v["attachments"]:
-                out.append("  %s  %s (%s, %s bytes)%s" % (a["part"], a["filename"] or "-", a["kind"] or a["mime"],
-                                                          a["size"], " cut short" if a["truncated"] else ""))
+                r = a.get("removed")
+                state = ""
+                if r:
+                    state = "  REMOVED, %s" % ("deleted" if r["purged_at"] else "in the trash until %s" %
+                                               time.strftime("%Y-%m-%d", time.localtime(r["purge_after"])))
+                out.append("  %s  %s (%s, %s bytes)%s%s" % (a["part"], a["filename"] or "-", a["kind"] or a["mime"],
+                                                            a["size"], " cut short" if a["truncated"] else "", state))
+                if r and r.get("summary"):
+                    out += textwrap.wrap("Summary: " + r["summary"], w - 1, initial_indent="      ",
+                                         subsequent_indent="      ")
+                if r and r.get("extract"):
+                    out += ["      Text (%d characters):" % len(r["extract"])]
+                    for para in r["extract"].split("\n")[:400]:
+                        out += textwrap.wrap(para, w - 1, initial_indent="        ", subsequent_indent="        ") \
+                            or [""]
                 for m in a["members"][:50]:
                     out.append("      %s" % m["inner_path"])
         out += ["", "Copies (%d):" % len(v["where"])]
@@ -241,9 +255,31 @@ class MessageScreen(Screen):
         elif k == "f" and self.v["sender"]:
             self.app.push(ListScreen(self.app, "with:%s" % self.v["sender"], "oldest",
                                      label="mail with %s" % self.v["sender"]))
+        elif k == "x":
+            todo = [a for a in self.v["attachments"] if a["stored"] == "blob" and not a.get("removed")]
+            if not todo:
+                self.app.status = "no attachment here can be removed"
+                return True
+            which = self.app.ask("Remove attachment number (%s, Enter = all): " % " ".join(a["part"] for a in todo))
+            if which is None:
+                return True
+            chosen = [a["hash"] for a in todo if not which.strip() or a["part"] in which.replace(",", " ").split()]
+            if self.app.remove_attachments(chosen):
+                self.reload()
+        elif k == "R":
+            from . import detach
+            blobs = [a["hash"] for a in self.v["attachments"] if a.get("removed") and not a["removed"]["purged_at"]]
+            if blobs and self.app.ask("Restore %d removed attachment(s)? [y/N] " % len(blobs)) in ("y", "Y", "s"):
+                done, problems = detach.restore(self.app.archive, blobs)
+                self.app.status = "restored %d" % done + ("; problems: %s" % problems if problems else "")
+                self.reload()
         else:
             return False
         return True
+
+    def reload(self):
+        self.v = view.message_view(self.app.archive, self.h)
+        self.width = None
 
 
 class PeopleScreen(Screen):
@@ -451,6 +487,16 @@ class SpaceScreen(Screen):
         if k in (curses.KEY_DOWN, "j"):
             self.pos += 1
             return True
+        if k == "x":
+            h = self.app.ask("Attachment hash to remove (from the list above): ")
+            if h and len(h.strip()) >= 6:
+                rows = self.app.con.execute("SELECT DISTINCT hash FROM attachments WHERE hash LIKE ?",
+                                            (h.strip().lower() + "%",)).fetchall()
+                if len(rows) != 1:
+                    self.app.status = "%d attachments match: type more of the hash" % len(rows)
+                elif self.app.remove_attachments([rows[0][0]]):
+                    self.__init__(self.app)
+            return True
         return super().key(k)
 
 
@@ -509,6 +555,38 @@ class App:
             self.status = "%s on %d message(s)" % (" ".join(done), len(hashes))
         except ValueError as err:
             self.status = str(err)
+
+    def remove_attachments(self, blobs):
+        """Show what removing these attachments frees, ask what stays in their place, and remove them (ADR 0008)."""
+        from . import detach, model
+        from .space import human
+        p = detach.plan(self.con, blobs)
+        if not p["count"]:
+            self.status = "nothing to remove (already removed, or kept inside the message text)"
+            return False
+        what = self.ask("Remove %d attachment(s), %s, from %d message(s)? In its place: t text, s summary, n note "
+                        "(Esc cancels): " % (p["count"], human(p["size"]), p["messages"]))
+        if what is None or what.strip().lower()[:1] not in ("t", "s", "n", ""):
+            self.status = "nothing removed"
+            return False
+        replace = {"t": "extract", "s": "summary", "n": "note", "": "extract"}[what.strip().lower()[:1]]
+        folder = self.archive.get_meta("detach_dir")
+        action = "delete"
+        if folder and self.ask("Save a copy to %s first? [y/N] " % folder) in ("y", "Y", "s", "S"):
+            action = "detach"
+        h, w = self.win.getmaxyx()
+        _put(self.win, h - 1, 0, "Removing…".ljust(w - 1), curses.A_BOLD)
+        self.win.refresh()
+        todo = [d["blob"] for d in p["items"] if d["state"] == "ok"]
+        try:
+            res = detach.remove(self.archive, todo, action=action, to=folder, replace=replace)
+        except model.ModelError as err:
+            self.status = str(err)
+            return False
+        self.status = "removed %d (in the trash for %d days; R restores)%s" % (
+            res["removed"], detach.trash_days(self.con), "; not removed: %s" % res["errors"][0][1]
+            if res["errors"] else "")
+        return True
 
     def model_action(self, k):
         from . import meaning, model
