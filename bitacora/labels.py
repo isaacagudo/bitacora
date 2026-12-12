@@ -103,7 +103,10 @@ def of_message(con, h):
     folders = [r[0] for r in con.execute("SELECT DISTINCT s.folder FROM copies c JOIN messages x ON x.hash=c.hash "
                                          "JOIN sources s ON s.id=c.source WHERE x.canon=? ORDER BY s.folder", (h,))
                if r[0]]
-    return {"own": own, "folders": folders}
+    seen = {}
+    for f in folders:                # INBOX (Apple Mail) and Inbox (Thunderbird) are one label, as in all_labels
+        seen.setdefault(f.lower(), f)
+    return {"own": own, "folders": list(seen.values())}
 
 
 def all_labels(con):
