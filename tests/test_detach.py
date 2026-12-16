@@ -10,7 +10,7 @@ from fakemodel import Fake
 
 from bitacora import cli, detach, extract, model, ops, search, view
 from bitacora.message import blake
-from bitacora.store import Archive
+from bitacora.store import SCHEMA_VERSION, Archive
 
 CONTRATO = blake(mailgen.CONTRATO)
 PLANO = blake(mailgen.PLANO)
@@ -219,7 +219,7 @@ def test_old_archive_gains_the_tables(tmp_path, mail):
     a.set_meta("schema_version", 3)
     a.close()
     b = Archive(str(tmp_path / "old"))
-    assert b.get_meta("schema_version") == "4" and detach.totals(b.con)["removed"] == 0
+    assert b.get_meta("schema_version") == str(SCHEMA_VERSION) and detach.totals(b.con)["removed"] == 0
     b.close()
 
 

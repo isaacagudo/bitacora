@@ -26,7 +26,9 @@ the record of everything that happened on board.</sub></p>
 
 | | | |
 |---|---|---|
-| 📬 **Every mailbox of every backup** | Thunderbird and Netscape folders, mbox and Eudora `.mbx`, Apple Mail `.emlx`, maildir, loose `.eml`, also inside zip files, or the ones an [archivero](https://github.com/isaacagudo/archivero) inventory found | ✅ M1 |
+| 📬 **Every mailbox of every backup** | Thunderbird and Netscape folders, mbox and Eudora `.mbx`, Apple Mail `.emlx`, maildir, MH, loose `.eml`, also inside zip files | ✅ M1 |
+| 🪟 **Outlook Express and Outlook** | Outlook Express `.dbx` folders read as they are; Outlook `.msg` items turned into messages you can search and export, with each `.msg` also kept byte for byte | ✅ M8 |
+| 🗄️ **Handed over by archivero** | The mailboxes an [archivero](https://github.com/isaacagudo/archivero) inventory found, also inside tarballs and disk images through its inbox folder, read in batches; a receipt of what is held in full lets archivero offer to delete it from the backup, file by file | ✅ M7 |
 | 🧬 **Each copy byte for byte, each attachment once** | Every copy is kept exactly as read; each attachment is stored once however many messages carry it, and `verify` rebuilds and checks every copy | ✅ M1 |
 | 🕵️ **Dates, duplicates and threads checked** | The real date from the Received headers when the sender's clock was wrong, damaged copies merged into the best one, replies linked only when the subject or the people fit | ✅ M1 |
 | ✅ **Safe to delete elsewhere** | `check` says whether every message of an export is in the archive before you delete it on the server; `backup` copies the archive and verifies the copy | ✅ M1 |
@@ -72,8 +74,24 @@ bitacora --archive ~/bitacora web          # prints a link to http://127.0.0.1:8
 bitacora --archive ~/bitacora tui          # the same in the terminal, also over ssh
 ```
 
-Set `BITACORA_ARCHIVE` to skip `--archive`. With an archivero inventory, `bitacora import --inventory
-inventory.db` reads the mailboxes it found (the inventory is opened read-only).
+Set `BITACORA_ARCHIVE` to skip `--archive`.
+
+With [archivero](https://github.com/isaacagudo/archivero), every mailbox of a backup, also inside tarballs and
+disk images ([ADR 0009](docs/adr/0009-mail-from-archivero-and-receipts.md)):
+
+```bash
+archivero mail --db inventory.db --archives       # find and mark the mailboxes
+archivero mail stage inbox --db inventory.db      # copy those inside archives to an inbox folder
+bitacora import --inventory inventory.db --inbox inbox --max-gb 5    # in batches; run again to go on
+bitacora sources --pending --inventory inventory.db --inbox inbox
+bitacora backup /Volumes/Other/bitacora           # the mail in two places
+bitacora receipt receipt.json                     # what is held in full
+archivero mail release receipt.json --db inventory.db --inbox inbox
+archivero mail prune receipt.json --db inventory.db   # deletes from the backup, asking for each file
+```
+
+The inventory and the inbox are only read. The receipt lists a mailbox only if it was read before a verified
+backup, has not changed since, and every one of its messages is in the archive.
 
 From the command line:
 
@@ -118,7 +136,7 @@ printed link.
 
 ```mermaid
 flowchart LR
-    B[(Old backups<br/>profiles · mbox · emlx · zip)] -->|read only| I[bitacora import]
+    B[(Old backups<br/>profiles · mbox · emlx · dbx · msg · zip)] -->|read only| I[bitacora import]
     I --> S[(Skeletons<br/>each copy, attachments cut out)]
     I --> BL[(blobs/<br/>each attachment once)]
     S --> A[Analysis<br/>dates · duplicates · threads]
@@ -141,7 +159,8 @@ flowchart LR
 
 ## 🛡️ Safety promise
 
-- bitácora **never writes to a mailbox** or to archivero's database: sources and inventories are opened read-only.
+- bitácora **never writes to a mailbox** or to archivero's database: sources, inventories and inboxes are opened
+  read-only. Deleting mail from a backup is archivero's `mail prune`, from bitácora's receipt, one file at a time.
   It writes only to its archive folder and to the export or backup paths you name, never over a file.
 - **No network code**: no IMAP, no cloud, no telemetry, no update checks. A test fails if any module imports a
   networking library; the web page listens on 127.0.0.1 only, and the model client refuses any host but this machine
@@ -161,7 +180,9 @@ flowchart LR
 | M4 | Labels as in Gmail (own and folder), sizes, filters by size, space audit | ✅ |
 | M5 | Remove attachments and keep the mail: text or summary in their place, checked copy, trash, restore | ✅ |
 | M6 | One person across addresses; text of every attachment indexed; better topic names | |
-| Later | PST and Outlook Express `.dbx`; mailboxes inside other archives and disk images through archivero | |
+| M7 | Mail from archivero: its list of mailboxes and its inbox for those inside archives and disk images, batches, receipts | ✅ |
+| M8 | Outlook Express `.dbx` folders and Outlook `.msg` items (converted, the file kept byte for byte) | ✅ |
+| Later | Outlook PST/OST and Outlook for Mac `.olm` (archivero already finds them) | |
 
 Details in [`docs/DESIGN.md`](docs/DESIGN.md#milestones).
 

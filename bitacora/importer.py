@@ -6,28 +6,42 @@ is skipped. A source that changed (Thunderbird compacted it, a copy grew) is rea
 source: what the archive already holds is never dropped because a source lost it.
 """
 
+import io
 import os
 import posixpath
 import sqlite3
+import struct
 import sys
 import time
 import urllib.parse
 import zipfile
 from dataclasses import dataclass, field
 
-from . import message, readers, skeleton
+from . import message, outlook, readers, skeleton
 
-FOLDER_FORMATS = ("emlx", "maildir", "eml")
+FOLDER_FORMATS = ("emlx", "maildir", "eml", "mh", "msg")
+SINGLE_FORMATS = ("mbox", "dbx")
 SKIP_EXT = {"msf", "dat", "sqlite", "db", "plist", "summary", "index", "toc"}
+# Outlook Express keeps its folder tree and bookkeeping in .dbx files that hold no messages.
+DBX_NOT_MAILBOXES = {"folders.dbx", "offline.dbx", "pop3uidl.dbx", "cleanup.dbx"}
 
 
 @dataclass
 class Spec:
-    """One source to read: an mbox file, or a folder of one-file-per-message mail."""
+    """One source to read: an mbox or .dbx file, or a folder of one-file-per-message mail."""
     path: str                  # on disk: the mbox file or the folder; inside a zip: the zip
     inner: str                 # '' on disk; the mbox or folder path inside the zip
     format: str
     items: list = field(default_factory=list)   # (locator, file path or member name, size, mtime)
+    origin: tuple = None       # (container, path) where an archivero inventory found it (ADR 0009)
+    inbox: str = None          # the archivero inbox folder it was copied to, if any
+    content_hash: str = None   # BLAKE2b of a one-file mailbox, when the inventory knows it and it is unchanged
+
+    def where(self):
+        """(container, path) of the mailbox in the backup: what archivero calls it."""
+        if self.origin:
+            return self.origin
+        return (self.path, self.inner) if self.inner else ("", self.path)
 
     def fingerprint(self):
         return "%d:%d:%.0f" % (len(self.items), sum(i[2] or 0 for i in self.items),
@@ -55,7 +69,7 @@ class Spec:
 
 
 def _strip_suffix(name):
-    for suffix in (".mbox", ".sbd", ".mbx"):
+    for suffix in (".mbox", ".sbd", ".mbx", ".dbx"):
         if name.lower().endswith(suffix):
             return name[:-len(suffix)]
     return name
@@ -79,6 +93,10 @@ def _kind(name, ext, subtype, dirname, sep):
         return "emlx"
     if ext == "eml":
         return "eml"
+    if ext == "dbx" and low not in DBX_NOT_MAILBOXES:
+        return "dbx"
+    if ext == "msg" and subtype != "not-msg":
+        return "msg"
     return None
 
 
@@ -102,7 +120,7 @@ def _build(rows, sep, container=None):
         kind = _kind(name, (ext or "").lower(), subtype, dirname, sep)
         if kind is None or not size:
             continue
-        if kind == "mbox":
+        if kind in SINGLE_FORMATS:
             key, loc = path, ""
         else:
             key = _group(kind, dirname, sep)
@@ -144,6 +162,9 @@ def _zip_specs(path):
             if not ext and posixpath.basename(dirname) not in ("cur", "new") and info.file_size:
                 with zf.open(info) as f:
                     subtype = "mbox" if _looks_mbox(f.read(5)) else None
+            elif ext == "msg" and info.file_size:
+                with zf.open(info) as f:
+                    subtype = None if outlook.is_msg(f.read(8)) else "not-msg"
             mtime = time.mktime(info.date_time + (0, 0, -1)) if info.date_time[0] >= 1980 else None
             rows.append((inner, dirname, name, ext, info.file_size, mtime, subtype))
     return _build(rows, "/", container=path)
@@ -169,6 +190,8 @@ def find_sources(paths):
         subtype = None
         if not ext and os.path.basename(dirname) not in ("cur", "new"):
             subtype = "mbox" if _looks_mbox(_peek(full)) else None
+        elif ext == "msg" and not outlook.is_msg(_peek(full, 8)):
+            subtype = "not-msg"      # other programs use .msg too (message catalogs, logs)
         rows.append((full, dirname, name, ext, st.st_size, st.st_mtime, subtype))
 
     for p in paths:
@@ -200,13 +223,13 @@ def inventory_sources(db_path, under=None):
     try:
         rows = con.execute(
             "SELECT path, dir, name, ext, size, mtime, subtype FROM files WHERE "
-            "(category='email' AND subtype IN ('mbox','eml')) OR ext IN ('mbox','mbx','emlx','eml') "
+            "(category='email' AND subtype IN ('mbox','eml')) OR ext IN ('mbox','mbx','emlx','eml','dbx','msg') "
             "OR dir LIKE '%/cur' OR dir LIKE '%/new' OR dir LIKE '%\\cur' OR dir LIKE '%\\new' "
             "OR (name='mbox' AND dir LIKE '%.mbox') ORDER BY path").fetchall()
         members = con.execute(
             "SELECT m.container, c.format, count(*) FROM members m JOIN containers c ON c.path=m.container "
             "WHERE m.is_dir=0 AND ((m.category='email' AND m.subtype IN ('mbox','eml')) "
-            "OR m.ext IN ('mbox','mbx','emlx','eml') OR m.inner_path LIKE '%/cur/%' "
+            "OR m.ext IN ('mbox','mbx','emlx','eml','dbx','msg') OR m.inner_path LIKE '%/cur/%' "
             "OR m.inner_path LIKE '%/new/%' OR m.name='mbox') GROUP BY 1, 2 ORDER BY 1").fetchall()
     finally:
         con.close()
@@ -235,7 +258,7 @@ class Importer:
         self.con = archive.con
         self.cfg = cfg or {}
         self.max_bytes = int(float(self.cfg.get("max_message_mb", 200)) * 1024 * 1024)
-        self.n = self.bytes = self.new = self.blob_bytes = self.skel_bytes = 0
+        self.n = self.bytes = self.new = self.blob_bytes = self.skel_bytes = self.same = 0
 
     def start(self, spec, size, mtime):
         fp = spec.fingerprint()
@@ -247,11 +270,32 @@ class Importer:
             self.con.execute("UPDATE sources SET status='reading', note=NULL, imported_at=? WHERE id=?",
                              (time.time(), sid))
             return sid
+        oc, op = spec.where()
         cur = self.con.execute(
-            "INSERT INTO sources(path, inner_path, format, folder, size, mtime, fingerprint, status, imported_at) "
-            "VALUES(?,?,?,?,?,?,?,'reading',?)",
-            (spec.path, spec.inner, spec.format, spec.folder(), size, mtime, fp, time.time()))
+            "INSERT INTO sources(path, inner_path, format, folder, size, mtime, fingerprint, status, imported_at, "
+            "origin_container, origin_path, origin_inbox, content_hash) VALUES(?,?,?,?,?,?,?,'reading',?,?,?,?,?)",
+            (spec.path, spec.inner, spec.format, spec.folder(), size, mtime, fp, time.time(), oc, op, spec.inbox,
+             spec.content_hash))
         return cur.lastrowid
+
+    def same_bytes(self, spec, size, mtime):
+        """A one-file mailbox with the same content as one read before: its copies are recorded again for this
+        place without reading it (the bytes are the same, so the messages are). Returns the source id or None."""
+        if not spec.content_hash:
+            return None
+        row = self.con.execute("SELECT id FROM sources WHERE content_hash=? AND status='ok' ORDER BY id LIMIT 1",
+                               (spec.content_hash,)).fetchone()
+        if not row:
+            return None
+        sid = self.start(spec, size, mtime)
+        self.con.execute("DELETE FROM copies WHERE source=?", (sid,))
+        self.con.execute(
+            "INSERT INTO copies(source, locator, hash, raw_hash, skeleton, copy_hash, size, deleted, flags, envelope, "
+            "damage, original) SELECT ?, locator, hash, raw_hash, skeleton, copy_hash, size, deleted, flags, "
+            "envelope, damage, original FROM copies WHERE source=?", (sid, row[0]))
+        self.finish(sid, "ok", "same bytes as source %d, not read again" % row[0])
+        self.same += 1
+        return sid
 
     def finish(self, sid, status="ok", note=None):
         self.con.execute("UPDATE sources SET status=?, note=? WHERE id=?", (status, note, sid))
@@ -313,12 +357,16 @@ class Importer:
         sh = message.blake(skel)
         self.skel_bytes += self.a.put_skeleton(sh, skel, bool(blobs))
 
+        original = None
+        if raw.original is not None:      # data is a conversion (.msg): the file itself is kept too (ADR 0010)
+            original = message.blake(raw.original)
+            self.blob_bytes += self.a.put_blob(original, raw.original, "msg")
         damage = list(rec["damage"]) + ([raw.truncated] if raw.truncated else [])
         self.con.execute(
             "INSERT OR REPLACE INTO copies(source, locator, hash, raw_hash, skeleton, copy_hash, size, deleted, "
-            "flags, envelope, damage) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "flags, envelope, damage, original) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (sid, raw.locator, h, message.blake(data), sh, rec["copy_hash"], len(data),
-             int(raw.deleted or rec["deleted"]), raw.flags, message.ts(raw.envelope), ",".join(damage)))
+             int(raw.deleted or rec["deleted"]), raw.flags, message.ts(raw.envelope), ",".join(damage), original))
         self.n += 1
         self.bytes += len(data)
         if self.n % 1000 == 0:
@@ -331,15 +379,40 @@ def _messages_of(spec, opener, max_bytes):
         with opener(spec.items[0][1]) as f:
             yield from readers.read_mbox(f, max_bytes)
         return
+    if spec.format == "dbx":
+        with opener(spec.items[0][1]) as f:
+            try:
+                f.fileno()
+            except (OSError, AttributeError, io.UnsupportedOperation):
+                f = io.BytesIO(f.read())    # inside a zip: seeking back would inflate it again each time
+            yield from readers.read_dbx(f, max_bytes)
+        return
     for loc, src, size, mtime in spec.items:
         with opener(src) as f:
             data = f.read()
-        if spec.format == "emlx":
+        if spec.format == "msg":
+            yield read_msg(loc, data)
+        elif spec.format == "emlx":
             yield readers.read_emlx(loc, data)
         elif spec.format == "maildir":
             yield readers.read_maildir_file(loc, data, mtime)
         else:
             yield readers.read_eml(loc, data)
+
+
+def read_msg(name, data):
+    """One Outlook .msg item as a RawMessage: the message made from it, with the file kept as the original."""
+    try:
+        c = outlook.convert(data)
+    except (outlook.MsgError, ValueError, struct.error, IndexError, KeyError) as err:
+        # Kept all the same: a stand-in message that names the file, with the file itself as the original.
+        h = message.blake(data)
+        stand_in = ("X-Bitacora-Unreadable-Msg: %s\r\nSubject: (unreadable .msg file %s)\r\n"
+                    "Message-ID: <%s@msg.bitacora.invalid>\r\n\r\n" % (type(err).__name__, name, h))
+        return readers.RawMessage(name, stand_in.encode("utf-8", "replace"),
+                                  truncated="unreadable .msg: %s" % str(err)[:80], original=data)
+    return readers.RawMessage(name, c.data, c.envelope, False, False, c.flags,
+                              "; ".join(c.notes), original=data)
 
 
 def _disk_open(path):
@@ -363,19 +436,40 @@ def read_specs(specs, max_bytes=200 * 1024 * 1024):
                     yield s, raw
 
 
-def import_sources(archive, specs, cfg=None, force=False, quiet=False):
-    """Read the specs not read before (same fingerprint and status ok); returns the Importer."""
-    ix = Importer(archive, cfg)
+def pending(archive, specs, force=False):
+    """The specs not read before (same place, same fingerprint, status ok)."""
     done = {(p, i, fp) for p, i, fp in archive.con.execute(
         "SELECT path, inner_path, fingerprint FROM sources WHERE status='ok'")}
-    todo = [s for s in specs if force or (s.path, s.inner, s.fingerprint()) not in done]
+    return [s for s in specs if force or (s.path, s.inner, s.fingerprint()) not in done]
+
+
+def import_sources(archive, specs, cfg=None, force=False, quiet=False, max_sources=None, max_gb=None):
+    """Read the specs not read before (same fingerprint and status ok); returns the Importer. max_sources and
+    max_gb stop after that many sources or bytes, so a long list is read in batches (the next run goes on)."""
+    ix = Importer(archive, cfg)
+    todo = pending(archive, specs, force)
+    left = 0
+    if max_sources is not None or max_gb is not None:
+        keep, total = [], 0
+        for s in todo:
+            size = sum(it[2] or 0 for it in s.items)
+            if keep and ((max_sources is not None and len(keep) >= max_sources) or
+                         (max_gb is not None and total + size > max_gb * 1024 ** 3)):
+                break
+            keep.append(s)
+            total += size
+        left = len(todo) - len(keep)
+        todo = keep
     if not quiet:
-        print("Sources found: %d (%d to read)" % (len(specs), len(todo)))
+        print("Sources found: %d (%d to read now%s)" % (len(specs), len(todo),
+                                                        ", %d left for the next run" % left if left else ""))
     t0 = time.time()
     last = 0.0
     for i, spec in enumerate(todo, 1):
         size = sum(it[2] or 0 for it in spec.items)
         mtime = max([it[3] or 0 for it in spec.items] or [0]) or None
+        if not force and ix.same_bytes(spec, size, mtime):
+            continue
         sid = ix.start(spec, size, mtime)
         try:
             for _, raw in read_specs([spec], ix.max_bytes):
@@ -395,6 +489,9 @@ def import_sources(archive, specs, cfg=None, force=False, quiet=False):
             print("\r" + " " * 72 + "\r", end="", file=sys.stderr)
         print("Read %d messages (%.1f MB) in %.0f s: %d new; attachments stored %.1f MB, message text %.1f MB." % (
             ix.n, ix.bytes / 1e6, time.time() - t0, ix.new, ix.blob_bytes / 1e6, ix.skel_bytes / 1e6))
+        if ix.same:
+            print("%d mailboxes had the same bytes as one already read: recorded without reading them again."
+                  % ix.same)
         if getattr(archive, "removed_seen", 0):
             print("%d attachments you removed were found again and stay removed (bitacora restore to bring one back)."
                   % archive.removed_seen)

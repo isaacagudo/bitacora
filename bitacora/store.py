@@ -14,7 +14,9 @@ import sys
 import tempfile
 import zlib
 
-SCHEMA_VERSION = 4   # 2: search index, people, lists; 3: vectors and topics; 4: removed attachments
+SCHEMA_VERSION = 6   # 2: search index, people, lists; 3: vectors and topics; 4: removed attachments;
+#                      5: where archivero found each source, backups, receipts (ADR 0009);
+#                      6: copies.original, the file a converted copy was made from (.msg, ADR 0010)
 DB_NAME = "bitacora.db"
 
 SCHEMA = """
@@ -43,6 +45,10 @@ CREATE TABLE IF NOT EXISTS sources (
     status      TEXT,
     note        TEXT,
     imported_at REAL,
+    origin_container TEXT,         -- where the mailbox is in the backup, as archivero names it (ADR 0009):
+    origin_path      TEXT,         --   '' and the path on disk, or the archive and the path inside it
+    origin_inbox     TEXT,         -- the archivero inbox folder it was read from, if any
+    content_hash     TEXT,         -- BLAKE2b of a one-file mailbox, when known: the same bytes are not read twice
     UNIQUE (path, inner_path, fingerprint)
 );
 
@@ -103,6 +109,7 @@ CREATE TABLE IF NOT EXISTS copies (
     flags      TEXT,
     envelope   TEXT,               -- date written by the program that stored it
     damage     TEXT,               -- why this copy looks damaged, comma separated
+    original   TEXT,               -- blob of the file this copy was converted from (an Outlook .msg), else NULL
     PRIMARY KEY (source, locator)
 );
 CREATE INDEX IF NOT EXISTS idx_copies_hash ON copies(hash);
@@ -181,7 +188,11 @@ class Archive:
         v = self.get_meta("schema_version")
         if v is not None and int(v) > SCHEMA_VERSION:
             sys.exit("Archive %s was created by a newer bitacora (schema %s)." % (self.path, v))
-        from . import detach, history, meaning, search
+        from . import detach, handoff, history, meaning, search
+        if "original" not in {r[1] for r in self.con.execute("PRAGMA table_info(copies)")}:
+            self.con.execute("ALTER TABLE copies ADD COLUMN original TEXT")     # schema 6
+        self.con.execute("CREATE INDEX IF NOT EXISTS idx_copies_original ON copies(original) WHERE original IS NOT NULL")
+        handoff.setup(self.con)             # schema 5 columns and tables
         search.setup(self.con)              # schema 2, 3 and 4 tables: an older archive just gains them
         meaning.setup(self.con)
         detach.setup(self.con)

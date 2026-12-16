@@ -272,7 +272,8 @@ def serve(archive, port=8770, open_token=True):
     httpd.daemon_threads = True
     url = "http://%s:%d/%s" % (HOST, port, "?t=" + token if token else "")
     print("bitácora on %s  (only this machine; Ctrl-C to stop)" % url)
-    print("From another computer: ssh -L %d:127.0.0.1:%d <this host>, then open the same link there." % (port, port))
+    print("From another computer: ssh -L %d:127.0.0.1:%d <this host>, then open the same link there." % (port, port),
+          flush=True)    # also when the output is a pipe or a log, not a terminal
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

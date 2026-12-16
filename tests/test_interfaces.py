@@ -108,3 +108,25 @@ def test_text_interface_runs(archive):
     assert status == 0, txt[-2000:]
     for word in ("Cena del viernes", "thread of", "People", "Ana Garcia", "Mailing lists", "Copies ("):
         assert word in txt
+
+
+def test_web_prints_its_link_when_the_output_is_not_a_terminal(archive):
+    import socket
+    import subprocess
+    import sys
+    with socket.socket() as sk:
+        sk.bind(("127.0.0.1", 0))
+        port = sk.getsockname()[1]
+    env = {k: v for k, v in os.environ.items() if k != "PYTHONUNBUFFERED"}
+    p = subprocess.Popen([sys.executable, "-m", "bitacora", "--archive", archive.path, "web", "--port", str(port)],
+                         stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env,
+                         cwd=os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+    try:
+        import select
+        ready, _, _ = select.select([p.stdout], [], [], 30)
+        assert ready, "the link was not printed (output not flushed?)"
+        line = p.stdout.readline().decode()
+        assert "http://127.0.0.1:%d/?t=" % port in line
+    finally:
+        p.kill()
+        p.wait()

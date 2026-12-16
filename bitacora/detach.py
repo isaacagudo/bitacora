@@ -126,6 +126,8 @@ def plan(con, blobs, selected=None, everywhere=False):
         removed = con.execute("SELECT purged_at FROM removals WHERE blob=?", (b,)).fetchone()
         if removed:
             d["state"] = "removed"
+        elif con.execute("SELECT 1 FROM copies WHERE original=? LIMIT 1", (b,)).fetchone():
+            d["state"] = "original"     # also the .msg file a message was read from (ADR 0010): kept
         elif d["filename"] is None and d["size"] == 0:
             d["state"] = "unknown"
         elif not d["stored"]:
@@ -145,7 +147,7 @@ def print_plan(p, limit=40):
     from .space import human
     why = {"removed": "already removed", "inline": "inside the message text, nothing to free",
            "shared": "also in messages outside the search (--everywhere to include them)",
-           "unknown": "no such attachment"}
+           "unknown": "no such attachment", "original": "also the .msg file a message was read from, kept"}
     for d in p["items"][:limit]:
         mark = "-" if d["state"] == "ok" else " "
         print(" %s %10s  %-48.48s %-6s in %d message(s)%s" % (
