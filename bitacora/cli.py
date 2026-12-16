@@ -20,17 +20,36 @@ def cmd_init(args):
     a.close()
 
 
-def cmd_import(args):
-    if not args.paths and not args.inventory:
-        sys.exit("Give folders or files to read, or --inventory with an archivero database.")
-    a = _archive(args, create=True)
+def _specs(args):
+    """The mailboxes to read: from paths, an archivero inventory (ADR 0009), or an archivero inbox."""
+    from . import handoff
     if args.inventory:
+        if handoff.has_mail_sources(args.inventory):
+            specs, later = handoff.inventory_mail(args.inventory, args.paths or None, args.inbox)
+            for why, n in sorted(later.items()):
+                print("Left for later: %d mailboxes %s" % (n, why))
+            return specs
         specs, later = importer.inventory_sources(args.inventory, args.paths or None)
         if later:
             print("Mailboxes inside archives not read yet (formats other than zip): %s" % later)
-    else:
-        specs = importer.find_sources(args.paths)
-    importer.import_sources(a, specs, force=args.force)
+            print("Run 'archivero mail' and 'archivero mail stage DIR' on the inventory, then import with --inbox DIR.")
+        return specs
+    specs = importer.find_sources(args.paths) if args.paths else []
+    if args.inbox:
+        more, missing = handoff.inbox_mail(args.inbox)
+        if missing:
+            print("%d mailboxes of the inbox have missing or changed copies: left out." % missing)
+        specs += more
+    return specs
+
+
+def cmd_import(args):
+    if not args.paths and not args.inventory and not args.inbox:
+        sys.exit("Give folders or files to read, --inventory with an archivero database, or --inbox with an "
+                 "archivero inbox folder.")
+    a = _archive(args, create=True)
+    specs = _specs(args)
+    importer.import_sources(a, specs, force=args.force, max_sources=args.max_sources, max_gb=args.max_gb)
     merged = analyze.analyze(a.con)
     print("Analysis done (%d damaged copies merged into a better one)." % merged)
     search.index(a, quiet=False)
@@ -289,8 +308,27 @@ def cmd_stats(args):
     a.close()
 
 
+def cmd_receipt(args):
+    from . import handoff
+    a = _archive(args)
+    data = handoff.make_receipt(a, args.out)
+    a.close()
+    sys.exit(0 if data["mailboxes"] else 1)
+
+
 def cmd_sources(args):
     a = _archive(args)
+    if args.pending:
+        if not args.inventory and not args.inbox and not args.paths:
+            sys.exit("--pending needs --inventory DB, --inbox DIR or paths.")
+        todo = importer.pending(a, _specs(args))
+        print("Mailboxes not read yet: %d (%.1f MB)" % (len(todo), sum(i[2] or 0 for s in todo for i in s.items) / 1e6))
+        for s in todo:
+            oc, op = s.where()
+            print("  %-7s %8.1f MB  %s" % (s.format, sum(i[2] or 0 for i in s.items) / 1e6,
+                                          "%s!/%s" % (oc, op) if oc else op))
+        a.close()
+        return
     for row in a.con.execute(
             "SELECT id, format, status, n_copies, n_unique, n_elsewhere, n_deleted, date_min, date_max, path, "
             "inner_path FROM sources ORDER BY path, inner_path, id"):
@@ -440,6 +478,10 @@ def main(argv=None):
                                             ".eml, zip")
     s.add_argument("--inventory", metavar="DB", help="take the mailboxes an archivero inventory found (read-only); "
                                                      "paths, if given, limit it to those folders")
+    s.add_argument("--inbox", metavar="DIR", help="an archivero inbox folder: the mailboxes it copied out of "
+                                                  "archives and disk images, with where they came from")
+    s.add_argument("--max-sources", type=int, metavar="N", help="read at most N mailboxes now (the rest next time)")
+    s.add_argument("--max-gb", type=float, metavar="G", help="read at most G GB of mailboxes now")
     s.add_argument("--force", action="store_true", help="read sources again even if unchanged")
     s.set_defaults(func=cmd_import)
 
@@ -553,8 +595,17 @@ def main(argv=None):
     s = sub.add_parser("stats", help="numbers only, no names, addresses, subjects or paths: safe to share")
     s.set_defaults(func=cmd_stats)
 
-    s = sub.add_parser("sources", help="list what was read, with counts")
+    s = sub.add_parser("sources", help="list what was read, with counts (--pending: what is left to read)")
+    s.add_argument("paths", nargs="*", help="with --pending: folders or files")
+    s.add_argument("--pending", action="store_true", help="mailboxes not read yet, from paths, --inventory or --inbox")
+    s.add_argument("--inventory", metavar="DB", help="an archivero inventory (read-only)")
+    s.add_argument("--inbox", metavar="DIR", help="an archivero inbox folder")
     s.set_defaults(func=cmd_sources)
+
+    s = sub.add_parser("receipt", help="write a receipt of the mailboxes held in full, for archivero to mark and "
+                                       "offer to delete (needs a verified backup newer than their import)")
+    s.add_argument("out", help="receipt file to create (JSON)")
+    s.set_defaults(func=cmd_receipt)
 
     s = sub.add_parser("remove", help="remove attachments and keep the mail: shows what it would do; --yes does it")
     s.add_argument("query", nargs="*", help="a search: attachments of the messages it finds")

@@ -17,7 +17,7 @@ from dataclasses import dataclass, field
 
 from . import message, readers, skeleton
 
-FOLDER_FORMATS = ("emlx", "maildir", "eml")
+FOLDER_FORMATS = ("emlx", "maildir", "eml", "mh")
 SKIP_EXT = {"msf", "dat", "sqlite", "db", "plist", "summary", "index", "toc"}
 
 
@@ -28,6 +28,15 @@ class Spec:
     inner: str                 # '' on disk; the mbox or folder path inside the zip
     format: str
     items: list = field(default_factory=list)   # (locator, file path or member name, size, mtime)
+    origin: tuple = None       # (container, path) where an archivero inventory found it (ADR 0009)
+    inbox: str = None          # the archivero inbox folder it was copied to, if any
+    content_hash: str = None   # BLAKE2b of a one-file mailbox, when the inventory knows it and it is unchanged
+
+    def where(self):
+        """(container, path) of the mailbox in the backup: what archivero calls it."""
+        if self.origin:
+            return self.origin
+        return (self.path, self.inner) if self.inner else ("", self.path)
 
     def fingerprint(self):
         return "%d:%d:%.0f" % (len(self.items), sum(i[2] or 0 for i in self.items),
@@ -235,7 +244,7 @@ class Importer:
         self.con = archive.con
         self.cfg = cfg or {}
         self.max_bytes = int(float(self.cfg.get("max_message_mb", 200)) * 1024 * 1024)
-        self.n = self.bytes = self.new = self.blob_bytes = self.skel_bytes = 0
+        self.n = self.bytes = self.new = self.blob_bytes = self.skel_bytes = self.same = 0
 
     def start(self, spec, size, mtime):
         fp = spec.fingerprint()
@@ -247,11 +256,32 @@ class Importer:
             self.con.execute("UPDATE sources SET status='reading', note=NULL, imported_at=? WHERE id=?",
                              (time.time(), sid))
             return sid
+        oc, op = spec.where()
         cur = self.con.execute(
-            "INSERT INTO sources(path, inner_path, format, folder, size, mtime, fingerprint, status, imported_at) "
-            "VALUES(?,?,?,?,?,?,?,'reading',?)",
-            (spec.path, spec.inner, spec.format, spec.folder(), size, mtime, fp, time.time()))
+            "INSERT INTO sources(path, inner_path, format, folder, size, mtime, fingerprint, status, imported_at, "
+            "origin_container, origin_path, origin_inbox, content_hash) VALUES(?,?,?,?,?,?,?,'reading',?,?,?,?,?)",
+            (spec.path, spec.inner, spec.format, spec.folder(), size, mtime, fp, time.time(), oc, op, spec.inbox,
+             spec.content_hash))
         return cur.lastrowid
+
+    def same_bytes(self, spec, size, mtime):
+        """A one-file mailbox with the same content as one read before: its copies are recorded again for this
+        place without reading it (the bytes are the same, so the messages are). Returns the source id or None."""
+        if not spec.content_hash:
+            return None
+        row = self.con.execute("SELECT id FROM sources WHERE content_hash=? AND status='ok' ORDER BY id LIMIT 1",
+                               (spec.content_hash,)).fetchone()
+        if not row:
+            return None
+        sid = self.start(spec, size, mtime)
+        self.con.execute("DELETE FROM copies WHERE source=?", (sid,))
+        self.con.execute(
+            "INSERT INTO copies(source, locator, hash, raw_hash, skeleton, copy_hash, size, deleted, flags, envelope, "
+            "damage) SELECT ?, locator, hash, raw_hash, skeleton, copy_hash, size, deleted, flags, envelope, damage "
+            "FROM copies WHERE source=?", (sid, row[0]))
+        self.finish(sid, "ok", "same bytes as source %d, not read again" % row[0])
+        self.same += 1
+        return sid
 
     def finish(self, sid, status="ok", note=None):
         self.con.execute("UPDATE sources SET status=?, note=? WHERE id=?", (status, note, sid))
@@ -363,19 +393,40 @@ def read_specs(specs, max_bytes=200 * 1024 * 1024):
                     yield s, raw
 
 
-def import_sources(archive, specs, cfg=None, force=False, quiet=False):
-    """Read the specs not read before (same fingerprint and status ok); returns the Importer."""
-    ix = Importer(archive, cfg)
+def pending(archive, specs, force=False):
+    """The specs not read before (same place, same fingerprint, status ok)."""
     done = {(p, i, fp) for p, i, fp in archive.con.execute(
         "SELECT path, inner_path, fingerprint FROM sources WHERE status='ok'")}
-    todo = [s for s in specs if force or (s.path, s.inner, s.fingerprint()) not in done]
+    return [s for s in specs if force or (s.path, s.inner, s.fingerprint()) not in done]
+
+
+def import_sources(archive, specs, cfg=None, force=False, quiet=False, max_sources=None, max_gb=None):
+    """Read the specs not read before (same fingerprint and status ok); returns the Importer. max_sources and
+    max_gb stop after that many sources or bytes, so a long list is read in batches (the next run goes on)."""
+    ix = Importer(archive, cfg)
+    todo = pending(archive, specs, force)
+    left = 0
+    if max_sources is not None or max_gb is not None:
+        keep, total = [], 0
+        for s in todo:
+            size = sum(it[2] or 0 for it in s.items)
+            if keep and ((max_sources is not None and len(keep) >= max_sources) or
+                         (max_gb is not None and total + size > max_gb * 1024 ** 3)):
+                break
+            keep.append(s)
+            total += size
+        left = len(todo) - len(keep)
+        todo = keep
     if not quiet:
-        print("Sources found: %d (%d to read)" % (len(specs), len(todo)))
+        print("Sources found: %d (%d to read now%s)" % (len(specs), len(todo),
+                                                        ", %d left for the next run" % left if left else ""))
     t0 = time.time()
     last = 0.0
     for i, spec in enumerate(todo, 1):
         size = sum(it[2] or 0 for it in spec.items)
         mtime = max([it[3] or 0 for it in spec.items] or [0]) or None
+        if not force and ix.same_bytes(spec, size, mtime):
+            continue
         sid = ix.start(spec, size, mtime)
         try:
             for _, raw in read_specs([spec], ix.max_bytes):
@@ -395,6 +446,9 @@ def import_sources(archive, specs, cfg=None, force=False, quiet=False):
             print("\r" + " " * 72 + "\r", end="", file=sys.stderr)
         print("Read %d messages (%.1f MB) in %.0f s: %d new; attachments stored %.1f MB, message text %.1f MB." % (
             ix.n, ix.bytes / 1e6, time.time() - t0, ix.new, ix.blob_bytes / 1e6, ix.skel_bytes / 1e6))
+        if ix.same:
+            print("%d mailboxes had the same bytes as one already read: recorded without reading them again."
+                  % ix.same)
         if getattr(archive, "removed_seen", 0):
             print("%d attachments you removed were found again and stay removed (bitacora restore to bring one back)."
                   % archive.removed_seen)

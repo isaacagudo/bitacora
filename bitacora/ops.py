@@ -12,7 +12,7 @@ import tempfile
 import time
 from collections import defaultdict
 
-from . import importer, message, readers
+from . import handoff, importer, message, readers
 from .store import DB_NAME, Archive
 
 
@@ -31,15 +31,8 @@ def check(archive, paths, show=20, cfg=None):
     missing = []
     for spec, raw in importer.read_specs(specs):
         total += 1
-        ch = message.blake(message.normalized_bytes(raw.data))
-        if con.execute("SELECT 1 FROM copies WHERE copy_hash=? LIMIT 1", (ch,)).fetchone():
-            found += 1
-            continue
-        try:
-            rec = message.parse(raw.data, cfg)
-        except Exception:
-            rec = None
-        if rec and con.execute("SELECT 1 FROM messages WHERE hash=?", (rec["hash"],)).fetchone():
+        ok, rec = handoff.held(con, raw, cfg)
+        if ok:
             found += 1
             continue
         where = spec.path + ("!" + spec.inner if spec.inner else "")
@@ -262,9 +255,11 @@ def backup(archive, dest):
               "matching files yourself (bitacora never deletes in a backup)." % (len(stale), dest))
     b = Archive(dest)
     try:
-        return verify(b)
+        problems = verify(b)
     finally:
         b.close()
+    handoff.record_backup(archive.con, dest, problems)   # a receipt needs a verified backup (ADR 0009)
+    return problems
 
 
 # ---------------------------------------------------------------- numbers only

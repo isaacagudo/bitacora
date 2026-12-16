@@ -14,3 +14,4 @@ changes; a new record supersedes it and the old one's status points to the new o
 | [0006](0006-local-model-as-librarian.md) | A local model as librarian: search by meaning, topics and cited answers | Accepted |
 | [0007](0007-labels-and-space.md) | Labels as in Gmail, and an audit of where the space goes | Accepted |
 | [0008](0008-remove-attachments-keep-mail.md) | Remove attachments and keep the mail, with a trash period and a text in their place | Accepted |
+| [0009](0009-mail-from-archivero-and-receipts.md) | Mail handed over by archivero, read in batches, and a receipt handed back | Accepted |

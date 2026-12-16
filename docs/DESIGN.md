@@ -29,7 +29,8 @@ messages it used. It never connects to a mail server or to any other service (AD
 
 | Table | One row per |
 | --- | --- |
-| `sources` | mbox file or folder of one-file-per-message mail read, on disk or inside a zip, with its fingerprint |
+| `sources` | mbox file or folder of one-file-per-message mail read, on disk or inside a zip, with its fingerprint and where archivero found it (ADR 0009) |
+| `backups` | backups made with `bitacora backup` and whether they verified (a receipt needs one) |
 | `messages` | distinct message (content hash), with dates and flags, duplicate merge (`canon`, `hidden`), thread |
 | `copies` | copy of a message in a source: locator, hash of the bytes read, skeleton, flags, damage |
 | `skeletons` | distinct skeleton: the copy's bytes with base64 attachments replaced by markers, zlib |
@@ -59,6 +60,7 @@ groups files into sources:
   received come from the trailing plist.
 - **maildir**: files in `cur/` and `new/`; flags (including `T`, trashed) and delivery time from the file name.
 - **eml**: loose `.eml` files, grouped by folder.
+- **mh**: MH folders (numbered files, one message each), when archivero lists them.
 - **zip**: mailboxes inside zip files are read from the zip, without extracting.
 
 Thunderbird's expunged flag (`X-Mozilla-Status` 0x0008) and IMAP deleted flag (`X-Mozilla-Status2` 0x00200000) mark a
@@ -71,6 +73,26 @@ copy is split into skeleton and blobs (`bitacora/skeleton.py`), checked, and sto
 
 A source already read with the same fingerprint (number of files, total size, newest modification time) is skipped.
 A changed source is read again as a new source; the old one and its copies stay.
+
+## Mail from archivero, and the receipt (ADR 0009)
+
+`bitacora/handoff.py` reads what archivero hands over, read-only: the `mail_sources` table of an inventory
+(`import --inventory DB`) and an inbox folder where archivero copied the mailboxes it found inside archives and disk
+images (`--inbox DIR`, with its `archivero-inbox.jsonl` manifest). Each source keeps its origin (`origin_container`,
+`origin_path`, `origin_inbox`). `--max-sources` and `--max-gb` read a long list in batches; `sources --pending`
+shows what is left. A one-file mailbox with the same content hash as one already read is recorded without reading it
+again.
+
+`bitacora receipt FILE` lists the mailboxes held in full: read before the last verified backup, unchanged since, and
+with every message in the archive (checked again now), each file with its size and BLAKE2b. archivero records it
+(`archivero mail release`) and offers to delete those files from the backup, asking for each one (`archivero mail
+prune`). bitácora itself never touches a source.
+
+```
+archivero mail --archives ─▶ mail_sources ─────────────▶ bitacora import --inventory inv.db --inbox inbox
+archivero mail stage inbox ─▶ inbox/ + manifest ────────┘        │
+bitacora backup DIR ─▶ bitacora receipt r.json ─▶ archivero mail release r.json ─▶ archivero mail prune r.json
+```
 
 ## Analysis (`bitacora analyze`, run after every import)
 
@@ -157,13 +179,14 @@ downloads. Over ssh: `ssh -L 8770:127.0.0.1:8770 host`, then open the printed li
 | Command | What it does |
 | --- | --- |
 | `init` | create an empty archive (`--archive DIR`, or `$BITACORA_ARCHIVE`, default `~/bitacora`) |
-| `import PATH... [--inventory DB]` | read mailboxes and store their messages, then analyze and index |
+| `import PATH... [--inventory DB] [--inbox DIR] [--max-sources N] [--max-gb G]` | read mailboxes and store their messages, then analyze and index; from an archivero inventory and inbox, in batches |
+| `receipt FILE` | the mailboxes held in full, for archivero to mark and offer to delete (ADR 0009) |
 | `check PATH...` | is every message under these paths in the archive? Exit status 1 if not |
 | `export mbox FILE` / `export eml DIR` | one copy of each message (filters: `--query`, `--source`, `--folder`; `--all`, `--with-deleted`); an mbox export is read back and compared |
 | `verify` | rebuild every copy and read every attachment; exit status 1 on any problem |
 | `backup DIR` | copy the database (SQLite backup) and the attachments not there yet, then verify the copy |
 | `stats` | numbers only: sources, copies, duplicates, damage, dates, threads, attachments, space |
-| `sources` | what was read, with counts and date range |
+| `sources [--pending --inventory DB --inbox DIR]` | what was read, with counts and date range; or what is left to read |
 | `show HASH [--original]` | print a stored message as it was read (removed attachments as notes; `--original` from the trash) |
 | `search QUERY` | messages matching the query (`--order`, `--snippets`, `--limit`) |
 | `people [TEXT]` / `lists` | people (most messages, or `--order first`) and mailing lists |
@@ -203,7 +226,11 @@ A typical way to free space on a mail server: export the old folders with the ma
    Next: index the text of every attachment, not only removed ones.
 6. **People**: one person across addresses and names; better topic names; a reranker for answers.
 
-Later: PST and Outlook Express `.dbx`; mailboxes inside other archive formats and disk images through archivero.
+7. **Mail from archivero** (done, ADR 0009): the mailboxes an archivero inventory lists, also from archives and disk
+   images through its inbox folder, read in batches; a receipt of what is held in full, so archivero can offer to
+   delete it from the backup.
+
+Later: PST, Outlook Express `.dbx`, Outlook for Mac `.olm` and `.msg` files (archivero already finds and marks them).
 
 ## Credits
 
