@@ -131,24 +131,35 @@ def export_mbox(archive, out, **sel):
     return len(expected)
 
 
+def _write_checked(path, data):
+    f, tmp = _new_file(path)
+    with f:
+        f.write(data)
+    with open(tmp, "rb") as g:
+        if message.blake(g.read()) != message.blake(data):
+            os.unlink(tmp)
+            sys.exit("%s read back differently: stopped." % path)
+    os.replace(tmp, path)
+
+
 def export_eml(archive, out_dir, **sel):
-    """One .eml file per selected message, named by date and hash."""
+    """One .eml file per selected message, named by date and hash. A message read from an Outlook .msg file also
+    gets that file back, byte for byte, next to it (ADR 0010)."""
     os.makedirs(out_dir, exist_ok=True)
-    n = 0
+    n = originals = 0
     for h, date, sender, skel in _selection(archive.con, **sel):
         stamp = date.replace("-", "").replace(":", "").replace(" ", "_") if date else "undated"
         path = os.path.join(out_dir, "%s_%s.eml" % (stamp, h[:12]))
-        data = archive.message_bytes(skel)[0]
-        f, tmp = _new_file(path)
-        with f:
-            f.write(data)
-        with open(tmp, "rb") as g:
-            if message.blake(g.read()) != message.blake(data):
-                os.unlink(tmp)
-                sys.exit("%s read back differently: stopped." % path)
-        os.replace(tmp, path)
+        _write_checked(path, archive.message_bytes(skel)[0])
         n += 1
-    print("Exported %d messages to %s." % (n, out_dir))
+        row = archive.con.execute("SELECT original FROM copies WHERE hash=? AND original IS NOT NULL "
+                                  "ORDER BY source LIMIT 1", (h,)).fetchone()
+        data = archive.get_blob(row[0]) if row else None
+        if data is not None:
+            _write_checked(path[:-4] + ".msg", data)
+            originals += 1
+    print("Exported %d messages to %s%s." % (n, out_dir, " (and %d original .msg files)" % originals
+                                             if originals else ""))
     return n
 
 
@@ -187,12 +198,17 @@ def verify(archive, quiet=False):
         if data is None or message.blake(data) != raw_hash:
             bad_copies += count
     copies = con.execute("SELECT count(*) FROM copies").fetchone()[0]
+    originals = con.execute("SELECT count(DISTINCT original) FROM copies WHERE original IS NOT NULL").fetchone()[0]
+    lost = con.execute("SELECT count(DISTINCT c.original) FROM copies c LEFT JOIN blobs b ON b.hash=c.original "
+                       "WHERE c.original IS NOT NULL AND b.hash IS NULL").fetchone()[0]
     in_trash = sum(1 for v in removed.values() if not v)
     print("Attachments stored: %d (in the trash: %d), unreadable or changed: %d" % (len(rows), in_trash, len(bad)))
     print("Copies: %d (%d distinct), not rebuilt byte for byte: %d" % (copies, n, bad_copies))
     if trimmed:
         print("Copies with removed attachments: %d (the rest of each message checked)" % trimmed)
-    problems = len(bad) + bad_copies
+    if originals:
+        print("Original .msg files kept: %d, missing: %d" % (originals, lost))
+    problems = len(bad) + bad_copies + lost
     print("Archive OK." if not problems else "PROBLEMS FOUND: restore the archive from a backup.")
     return problems
 

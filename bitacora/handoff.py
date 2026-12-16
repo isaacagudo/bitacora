@@ -17,7 +17,7 @@ import urllib.parse
 
 from . import importer, message
 
-READABLE = ("mbox", "maildir", "emlx", "eml", "mh")
+READABLE = ("mbox", "maildir", "emlx", "eml", "mh", "dbx", "msg")
 MANIFEST = "archivero-inbox.jsonl"
 RECEIPT_VERSION = 1
 
@@ -64,9 +64,9 @@ def _stat(path):
 def disk_spec(path, fmt):
     """The spec of one mailbox on disk, listed now (so its fingerprint is what is there today)."""
     path = os.path.abspath(path)
-    if fmt == "mbox":
+    if fmt in importer.SINGLE_FORMATS:
         st = _stat(path)
-        return importer.Spec(path, "", "mbox", [("", path, st.st_size, st.st_mtime)]) if st else None
+        return importer.Spec(path, "", fmt, [("", path, st.st_size, st.st_mtime)]) if st else None
     items = []
     if fmt == "maildir":
         for sub in ("cur", "new"):
@@ -84,10 +84,10 @@ def disk_spec(path, fmt):
                     st = _stat(full)
                     if st:
                         items.append((os.path.relpath(full, path).replace(os.sep, "/"), full, st.st_size, st.st_mtime))
-    elif fmt in ("eml", "mh"):
+    elif fmt in ("eml", "mh", "msg"):
         for name in sorted(os.listdir(path)) if os.path.isdir(path) else ():
             full = os.path.join(path, name)
-            if (fmt == "eml" and name.lower().endswith(".eml")) or (fmt == "mh" and name.isdigit()):
+            if name.lower().endswith("." + fmt) if fmt != "mh" else name.isdigit():
                 st = _stat(full)
                 if st and os.path.isfile(full):
                     items.append((name, full, st.st_size, st.st_mtime))
@@ -125,8 +125,8 @@ def inbox_spec(inbox, e):
         return None
     fmt = e.get("format")
     base = os.path.join(inbox, e["inbox"])
-    if fmt == "mbox":
-        spec = importer.Spec(items[0][1], "", "mbox", [("", items[0][1], items[0][2], items[0][3])])
+    if fmt in importer.SINGLE_FORMATS:
+        spec = importer.Spec(items[0][1], "", fmt, [("", items[0][1], items[0][2], items[0][3])])
         spec.content_hash = files[0].get("blake2b")
     else:
         spec = importer.Spec(base, "", fmt, [(os.path.relpath(full, base).replace(os.sep, "/"), full, size, mtime)
@@ -168,7 +168,7 @@ def inventory_mail(db_path, under=None, inbox=None):
                 later["gone or empty since the inventory"] = later.get("gone or empty since the inventory", 0) + 1
                 continue
             spec.origin = ("", p)
-            if fmt == "mbox" and h and n == 1 and newest and abs(spec.items[0][3] - newest) < 1:
+            if fmt in importer.SINGLE_FORMATS and h and n == 1 and newest and abs(spec.items[0][3] - newest) < 1:
                 spec.content_hash = h      # unchanged since archivero hashed it
         specs.append(spec)
     return specs, later
@@ -294,6 +294,11 @@ def make_receipt(archive, out, cfg=None, quiet=False):
                 files.append({"path": src, "size": got[0], "blake2b": got[1]})
         if not files:
             skip("inbox copy differs from what archivero copied")
+            continue
+        if fmt == "msg" and any(not con.execute("SELECT 1 FROM copies c JOIN blobs b ON b.hash=c.original "
+                                                "WHERE c.original=? LIMIT 1", (fe["blake2b"],)).fetchone()
+                                for fe in files):
+            skip(".msg files not kept as they are")      # the message alone is not the whole .msg (ADR 0010)
             continue
         boxes.append({"container": oc, "path": op, "format": fmt, "messages": n, "source": sid, "files": files})
     data = {"bitacora_receipt": RECEIPT_VERSION, "archive": archive.path,

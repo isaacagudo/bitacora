@@ -475,7 +475,7 @@ def main(argv=None):
 
     s = sub.add_parser("import", help="read mailboxes (never changed) and store their messages")
     s.add_argument("paths", nargs="*", help="folders or files: Thunderbird profiles, mbox, .mbx, emlx, maildir, "
-                                            ".eml, zip")
+                                            ".eml, Outlook Express .dbx, Outlook .msg, zip")
     s.add_argument("--inventory", metavar="DB", help="take the mailboxes an archivero inventory found (read-only); "
                                                      "paths, if given, limit it to those folders")
     s.add_argument("--inbox", metavar="DIR", help="an archivero inbox folder: the mailboxes it copied out of "

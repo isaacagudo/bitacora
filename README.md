@@ -27,6 +27,7 @@ the record of everything that happened on board.</sub></p>
 | | | |
 |---|---|---|
 | 📬 **Every mailbox of every backup** | Thunderbird and Netscape folders, mbox and Eudora `.mbx`, Apple Mail `.emlx`, maildir, MH, loose `.eml`, also inside zip files | ✅ M1 |
+| 🪟 **Outlook Express and Outlook** | Outlook Express `.dbx` folders read as they are; Outlook `.msg` items turned into messages you can search and export, with each `.msg` also kept byte for byte | ✅ M8 |
 | 🗄️ **Handed over by archivero** | The mailboxes an [archivero](https://github.com/isaacagudo/archivero) inventory found, also inside tarballs and disk images through its inbox folder, read in batches; a receipt of what is held in full lets archivero offer to delete it from the backup, file by file | ✅ M7 |
 | 🧬 **Each copy byte for byte, each attachment once** | Every copy is kept exactly as read; each attachment is stored once however many messages carry it, and `verify` rebuilds and checks every copy | ✅ M1 |
 | 🕵️ **Dates, duplicates and threads checked** | The real date from the Received headers when the sender's clock was wrong, damaged copies merged into the best one, replies linked only when the subject or the people fit | ✅ M1 |
@@ -135,7 +136,7 @@ printed link.
 
 ```mermaid
 flowchart LR
-    B[(Old backups<br/>profiles · mbox · emlx · zip)] -->|read only| I[bitacora import]
+    B[(Old backups<br/>profiles · mbox · emlx · dbx · msg · zip)] -->|read only| I[bitacora import]
     I --> S[(Skeletons<br/>each copy, attachments cut out)]
     I --> BL[(blobs/<br/>each attachment once)]
     S --> A[Analysis<br/>dates · duplicates · threads]
@@ -180,7 +181,8 @@ flowchart LR
 | M5 | Remove attachments and keep the mail: text or summary in their place, checked copy, trash, restore | ✅ |
 | M6 | One person across addresses; text of every attachment indexed; better topic names | |
 | M7 | Mail from archivero: its list of mailboxes and its inbox for those inside archives and disk images, batches, receipts | ✅ |
-| Later | PST, Outlook Express `.dbx`, Outlook for Mac `.olm`, `.msg` (archivero already finds them) | |
+| M8 | Outlook Express `.dbx` folders and Outlook `.msg` items (converted, the file kept byte for byte) | ✅ |
+| Later | Outlook PST/OST and Outlook for Mac `.olm` (archivero already finds them) | |
 
 Details in [`docs/DESIGN.md`](docs/DESIGN.md#milestones).
 

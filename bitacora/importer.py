@@ -6,24 +6,29 @@ is skipped. A source that changed (Thunderbird compacted it, a copy grew) is rea
 source: what the archive already holds is never dropped because a source lost it.
 """
 
+import io
 import os
 import posixpath
 import sqlite3
+import struct
 import sys
 import time
 import urllib.parse
 import zipfile
 from dataclasses import dataclass, field
 
-from . import message, readers, skeleton
+from . import message, outlook, readers, skeleton
 
-FOLDER_FORMATS = ("emlx", "maildir", "eml", "mh")
+FOLDER_FORMATS = ("emlx", "maildir", "eml", "mh", "msg")
+SINGLE_FORMATS = ("mbox", "dbx")
 SKIP_EXT = {"msf", "dat", "sqlite", "db", "plist", "summary", "index", "toc"}
+# Outlook Express keeps its folder tree and bookkeeping in .dbx files that hold no messages.
+DBX_NOT_MAILBOXES = {"folders.dbx", "offline.dbx", "pop3uidl.dbx", "cleanup.dbx"}
 
 
 @dataclass
 class Spec:
-    """One source to read: an mbox file, or a folder of one-file-per-message mail."""
+    """One source to read: an mbox or .dbx file, or a folder of one-file-per-message mail."""
     path: str                  # on disk: the mbox file or the folder; inside a zip: the zip
     inner: str                 # '' on disk; the mbox or folder path inside the zip
     format: str
@@ -64,7 +69,7 @@ class Spec:
 
 
 def _strip_suffix(name):
-    for suffix in (".mbox", ".sbd", ".mbx"):
+    for suffix in (".mbox", ".sbd", ".mbx", ".dbx"):
         if name.lower().endswith(suffix):
             return name[:-len(suffix)]
     return name
@@ -88,6 +93,10 @@ def _kind(name, ext, subtype, dirname, sep):
         return "emlx"
     if ext == "eml":
         return "eml"
+    if ext == "dbx" and low not in DBX_NOT_MAILBOXES:
+        return "dbx"
+    if ext == "msg" and subtype != "not-msg":
+        return "msg"
     return None
 
 
@@ -111,7 +120,7 @@ def _build(rows, sep, container=None):
         kind = _kind(name, (ext or "").lower(), subtype, dirname, sep)
         if kind is None or not size:
             continue
-        if kind == "mbox":
+        if kind in SINGLE_FORMATS:
             key, loc = path, ""
         else:
             key = _group(kind, dirname, sep)
@@ -153,6 +162,9 @@ def _zip_specs(path):
             if not ext and posixpath.basename(dirname) not in ("cur", "new") and info.file_size:
                 with zf.open(info) as f:
                     subtype = "mbox" if _looks_mbox(f.read(5)) else None
+            elif ext == "msg" and info.file_size:
+                with zf.open(info) as f:
+                    subtype = None if outlook.is_msg(f.read(8)) else "not-msg"
             mtime = time.mktime(info.date_time + (0, 0, -1)) if info.date_time[0] >= 1980 else None
             rows.append((inner, dirname, name, ext, info.file_size, mtime, subtype))
     return _build(rows, "/", container=path)
@@ -178,6 +190,8 @@ def find_sources(paths):
         subtype = None
         if not ext and os.path.basename(dirname) not in ("cur", "new"):
             subtype = "mbox" if _looks_mbox(_peek(full)) else None
+        elif ext == "msg" and not outlook.is_msg(_peek(full, 8)):
+            subtype = "not-msg"      # other programs use .msg too (message catalogs, logs)
         rows.append((full, dirname, name, ext, st.st_size, st.st_mtime, subtype))
 
     for p in paths:
@@ -209,13 +223,13 @@ def inventory_sources(db_path, under=None):
     try:
         rows = con.execute(
             "SELECT path, dir, name, ext, size, mtime, subtype FROM files WHERE "
-            "(category='email' AND subtype IN ('mbox','eml')) OR ext IN ('mbox','mbx','emlx','eml') "
+            "(category='email' AND subtype IN ('mbox','eml')) OR ext IN ('mbox','mbx','emlx','eml','dbx','msg') "
             "OR dir LIKE '%/cur' OR dir LIKE '%/new' OR dir LIKE '%\\cur' OR dir LIKE '%\\new' "
             "OR (name='mbox' AND dir LIKE '%.mbox') ORDER BY path").fetchall()
         members = con.execute(
             "SELECT m.container, c.format, count(*) FROM members m JOIN containers c ON c.path=m.container "
             "WHERE m.is_dir=0 AND ((m.category='email' AND m.subtype IN ('mbox','eml')) "
-            "OR m.ext IN ('mbox','mbx','emlx','eml') OR m.inner_path LIKE '%/cur/%' "
+            "OR m.ext IN ('mbox','mbx','emlx','eml','dbx','msg') OR m.inner_path LIKE '%/cur/%' "
             "OR m.inner_path LIKE '%/new/%' OR m.name='mbox') GROUP BY 1, 2 ORDER BY 1").fetchall()
     finally:
         con.close()
@@ -277,8 +291,8 @@ class Importer:
         self.con.execute("DELETE FROM copies WHERE source=?", (sid,))
         self.con.execute(
             "INSERT INTO copies(source, locator, hash, raw_hash, skeleton, copy_hash, size, deleted, flags, envelope, "
-            "damage) SELECT ?, locator, hash, raw_hash, skeleton, copy_hash, size, deleted, flags, envelope, damage "
-            "FROM copies WHERE source=?", (sid, row[0]))
+            "damage, original) SELECT ?, locator, hash, raw_hash, skeleton, copy_hash, size, deleted, flags, "
+            "envelope, damage, original FROM copies WHERE source=?", (sid, row[0]))
         self.finish(sid, "ok", "same bytes as source %d, not read again" % row[0])
         self.same += 1
         return sid
@@ -343,12 +357,16 @@ class Importer:
         sh = message.blake(skel)
         self.skel_bytes += self.a.put_skeleton(sh, skel, bool(blobs))
 
+        original = None
+        if raw.original is not None:      # data is a conversion (.msg): the file itself is kept too (ADR 0010)
+            original = message.blake(raw.original)
+            self.blob_bytes += self.a.put_blob(original, raw.original, "msg")
         damage = list(rec["damage"]) + ([raw.truncated] if raw.truncated else [])
         self.con.execute(
             "INSERT OR REPLACE INTO copies(source, locator, hash, raw_hash, skeleton, copy_hash, size, deleted, "
-            "flags, envelope, damage) VALUES(?,?,?,?,?,?,?,?,?,?,?)",
+            "flags, envelope, damage, original) VALUES(?,?,?,?,?,?,?,?,?,?,?,?)",
             (sid, raw.locator, h, message.blake(data), sh, rec["copy_hash"], len(data),
-             int(raw.deleted or rec["deleted"]), raw.flags, message.ts(raw.envelope), ",".join(damage)))
+             int(raw.deleted or rec["deleted"]), raw.flags, message.ts(raw.envelope), ",".join(damage), original))
         self.n += 1
         self.bytes += len(data)
         if self.n % 1000 == 0:
@@ -361,15 +379,40 @@ def _messages_of(spec, opener, max_bytes):
         with opener(spec.items[0][1]) as f:
             yield from readers.read_mbox(f, max_bytes)
         return
+    if spec.format == "dbx":
+        with opener(spec.items[0][1]) as f:
+            try:
+                f.fileno()
+            except (OSError, AttributeError, io.UnsupportedOperation):
+                f = io.BytesIO(f.read())    # inside a zip: seeking back would inflate it again each time
+            yield from readers.read_dbx(f, max_bytes)
+        return
     for loc, src, size, mtime in spec.items:
         with opener(src) as f:
             data = f.read()
-        if spec.format == "emlx":
+        if spec.format == "msg":
+            yield read_msg(loc, data)
+        elif spec.format == "emlx":
             yield readers.read_emlx(loc, data)
         elif spec.format == "maildir":
             yield readers.read_maildir_file(loc, data, mtime)
         else:
             yield readers.read_eml(loc, data)
+
+
+def read_msg(name, data):
+    """One Outlook .msg item as a RawMessage: the message made from it, with the file kept as the original."""
+    try:
+        c = outlook.convert(data)
+    except (outlook.MsgError, ValueError, struct.error, IndexError, KeyError) as err:
+        # Kept all the same: a stand-in message that names the file, with the file itself as the original.
+        h = message.blake(data)
+        stand_in = ("X-Bitacora-Unreadable-Msg: %s\r\nSubject: (unreadable .msg file %s)\r\n"
+                    "Message-ID: <%s@msg.bitacora.invalid>\r\n\r\n" % (type(err).__name__, name, h))
+        return readers.RawMessage(name, stand_in.encode("utf-8", "replace"),
+                                  truncated="unreadable .msg: %s" % str(err)[:80], original=data)
+    return readers.RawMessage(name, c.data, c.envelope, False, False, c.flags,
+                              "; ".join(c.notes), original=data)
 
 
 def _disk_open(path):

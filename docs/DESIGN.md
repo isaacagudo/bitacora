@@ -23,16 +23,16 @@ messages it used. It never connects to a mail server or to any other service (AD
                              search_fts + search_ids, people, lists, vectors, topics, topic_members
 <archive>/state.db           what the owner opened and asked (ADR 0005) and their own labels (ADR 0007), kept apart so
                              the web page reads the archive read-only
-<archive>/blobs/ab/cd/<hash> attachment contents, one file per distinct content (raw or zlib)
+<archive>/blobs/ab/cd/<hash> attachment contents, and Outlook .msg files as read, one file per distinct content (raw or zlib)
 <archive>/trash/<hash>       removed attachments until purged (ADR 0008)
 ```
 
 | Table | One row per |
 | --- | --- |
-| `sources` | mbox file or folder of one-file-per-message mail read, on disk or inside a zip, with its fingerprint and where archivero found it (ADR 0009) |
+| `sources` | mbox or `.dbx` file, or folder of one-file-per-message mail read, on disk or inside a zip, with its fingerprint and where archivero found it (ADR 0009) |
 | `backups` | backups made with `bitacora backup` and whether they verified (a receipt needs one) |
 | `messages` | distinct message (content hash), with dates and flags, duplicate merge (`canon`, `hidden`), thread |
-| `copies` | copy of a message in a source: locator, hash of the bytes read, skeleton, flags, damage |
+| `copies` | copy of a message in a source: locator, hash of the bytes read, skeleton, flags, damage; `original`, the blob of the `.msg` it was converted from (ADR 0010) |
 | `skeletons` | distinct skeleton: the copy's bytes with base64 attachments replaced by markers, zlib |
 | `blobs` | distinct attachment content in `blobs/` |
 | `attachments` | attachment of a message: name, declared and detected type, size, hash, where it is stored |
@@ -61,6 +61,10 @@ groups files into sources:
 - **maildir**: files in `cur/` and `new/`; flags (including `T`, trashed) and delivery time from the file name.
 - **eml**: loose `.eml` files, grouped by folder.
 - **mh**: MH folders (numbered files, one message each), when archivero lists them.
+- **dbx**: Outlook Express 5/6 folder files, read through their index tree and block chains; the text is stored as
+  it came in (ADR 0010). `Folders.dbx` and the other bookkeeping files are skipped.
+- **msg**: folders of Outlook `.msg` items (compound files, `cfb.py`), converted to RFC 822 by `outlook.py`; the
+  `.msg` itself is kept as a blob so it can be given back byte for byte (ADR 0010).
 - **zip**: mailboxes inside zip files are read from the zip, without extracting.
 
 Thunderbird's expunged flag (`X-Mozilla-Status` 0x0008) and IMAP deleted flag (`X-Mozilla-Status2` 0x00200000) mark a
@@ -182,8 +186,8 @@ downloads. Over ssh: `ssh -L 8770:127.0.0.1:8770 host`, then open the printed li
 | `import PATH... [--inventory DB] [--inbox DIR] [--max-sources N] [--max-gb G]` | read mailboxes and store their messages, then analyze and index; from an archivero inventory and inbox, in batches |
 | `receipt FILE` | the mailboxes held in full, for archivero to mark and offer to delete (ADR 0009) |
 | `check PATH...` | is every message under these paths in the archive? Exit status 1 if not |
-| `export mbox FILE` / `export eml DIR` | one copy of each message (filters: `--query`, `--source`, `--folder`; `--all`, `--with-deleted`); an mbox export is read back and compared |
-| `verify` | rebuild every copy and read every attachment; exit status 1 on any problem |
+| `export mbox FILE` / `export eml DIR` | one copy of each message (filters: `--query`, `--source`, `--folder`; `--all`, `--with-deleted`); an mbox export is read back and compared; `eml` also gives back each original `.msg` |
+| `verify` | rebuild every copy and read every attachment and original `.msg`; exit status 1 on any problem |
 | `backup DIR` | copy the database (SQLite backup) and the attachments not there yet, then verify the copy |
 | `stats` | numbers only: sources, copies, duplicates, damage, dates, threads, attachments, space |
 | `sources [--pending --inventory DB --inbox DIR]` | what was read, with counts and date range; or what is left to read |
@@ -230,7 +234,11 @@ A typical way to free space on a mail server: export the old folders with the ma
    images through its inbox folder, read in batches; a receipt of what is held in full, so archivero can offer to
    delete it from the backup.
 
-Later: PST, Outlook Express `.dbx`, Outlook for Mac `.olm` and `.msg` files (archivero already finds and marks them).
+8. **Outlook Express and Outlook `.msg`** (done, ADR 0010): `.dbx` folders read as they are; `.msg` items
+   converted to messages, with the file kept byte for byte; both from disk, zip files and archivero's list and inbox.
+
+Later: PST/OST and Outlook for Mac `.olm` (archivero already finds and marks them); `outlook.py` already turns MAPI
+items into messages.
 
 ## Credits
 
